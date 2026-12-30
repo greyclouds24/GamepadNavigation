@@ -7,10 +7,16 @@ import tkinter as tk
 from typing import TYPE_CHECKING
 
 from ..engine import EngineStatus
+from ..keys import slot_label
+from ..win_input import is_minimized, make_taskbar_window, minimize_window
 from . import theme
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..app import App
+
+
+_MODES = (("mouse", "Mouse"), ("keyboard", "Keyboard"), ("game", "Game"))
+_MODE_NAMES = dict(_MODES)
 
 
 class Overlay:
@@ -22,6 +28,7 @@ class Overlay:
         self._flash_until = 0.0
         self._flash_text = ""
         self._last_status = EngineStatus()
+        self._window_title = ""
 
         root.title("Gamepad Macropad")
         root.overrideredirect(True)
@@ -30,11 +37,12 @@ class Overlay:
         root.configure(bg=theme.BORDER)
         root.protocol("WM_DELETE_WINDOW", app.quit)
 
-        self.frame = tk.Frame(root, bg=theme.BG, padx=8, pady=5)
+        self.frame = tk.Frame(root, bg=theme.BG, padx=10, pady=7)
         self.frame.pack(fill="both", expand=True, padx=1, pady=1)
         self._build()
         self._place_initial()
         self._bind_drag(self.frame)
+        self.root.after(20, self._join_taskbar)
         self.root.after(1500, self._keep_on_top)
 
     # -- construction ------------------------------------------------------------
@@ -51,32 +59,43 @@ class Overlay:
 
         self.btn_close = theme.flat_button(top, "\u2715", self.app.quit, fg=theme.FG_DIM)
         self.btn_close.pack(side="right")
-        self.btn_compact = theme.flat_button(top, "\u2013", self.toggle_compact, fg=theme.FG_DIM)
+        self.btn_compact = theme.flat_button(top, "\u25A1", self.toggle_compact, fg=theme.FG_DIM)
         self.btn_compact.pack(side="right")
-        self.btn_settings = theme.flat_button(top, "\u2699", self.app.open_settings, fg=theme.FG_DIM)
+        self.btn_minimize = theme.flat_button(top, "\u2013", self.minimize, fg=theme.FG_DIM)
+        self.btn_minimize.pack(side="right")
+
+        self.controls = tk.Frame(f, bg=theme.BG)
+        self.controls.pack(fill="x", pady=(6, 0))
+        self.mode_buttons: dict[str, tk.Label] = {}
+        for mode, name in _MODES:
+            btn = theme.flat_button(self.controls, name, lambda m=mode: self.app.set_input_mode(m), padx=10)
+            btn.pack(side="left", padx=(0, 2))
+            self.mode_buttons[mode] = btn
+        self.btn_settings = theme.flat_button(self.controls, "Settings", self.app.open_settings, font=theme.FONT)
         self.btn_settings.pack(side="right")
-        self.btn_mode = theme.flat_button(top, "M", self.app.toggle_input_mode, fg=theme.FG_DIM)
-        self.btn_mode.pack(side="right")
-        self.btn_pause = theme.flat_button(top, "\u23F8", self._pause_or_numbers, fg=theme.FG_DIM)
-        self.btn_pause.pack(side="right")
+        self.btn_pause = theme.flat_button(self.controls, "Pause", self.app.toggle_enabled, font=theme.FONT)
+        self.btn_pause.pack(side="right", padx=(14, 0))
+        # Only shown in keyboard mode.
+        self.btn_numbers = theme.flat_button(self.controls, "123", self.app.toggle_number_mode, font=theme.FONT)
 
         self.bottom = tk.Frame(f, bg=theme.BG)
-        self.bottom.pack(fill="x", pady=(3, 0))
-        self.info = tk.Label(self.bottom, text="", bg=theme.BG, fg=theme.FG_DIM, font=theme.FONT_SMALL, anchor="w")
+        self.bottom.pack(fill="x", pady=(5, 0))
+        self.info = tk.Label(self.bottom, text="", bg=theme.BG, fg=theme.FG_DIM, font=theme.FONT_SMALL, anchor="w",
+                             justify="left", width=58, wraplength=theme.px(400))
         self.info.pack(side="left", fill="x", expand=True)
-        self.pressed = tk.Label(self.bottom, text="", bg=theme.BG, fg=theme.ACCENT, font=theme.FONT_SMALL, anchor="e")
-        self.pressed.pack(side="right")
 
         self.menu = tk.Menu(self.root, tearoff=0, bg=theme.BG_RAISED, fg=theme.FG,
                             activebackground=theme.ACCENT_DARK, activeforeground="#fff", bd=0)
         self.menu.add_command(label="Settings...", command=self.app.open_settings)
         self.menu.add_command(label="Switch mouse / keyboard", command=self.app.toggle_input_mode)
-        self.menu.add_command(label="Number mode (keyboard)", command=self.app.toggle_number_mode)
+        self.menu.add_command(label="Right stick: scroll / arrow keys", command=self.app.toggle_right_stick_mode)
+        self.menu.add_command(label="Letters / numbers (keyboard mode)", command=self.app.toggle_number_mode)
         self.menu.add_command(label="Pause / resume", command=self.app.toggle_enabled)
-        self.menu.add_command(label="Compact / expand", command=self.toggle_compact)
+        self.menu.add_command(label="Minimize", command=self.minimize)
+        self.menu.add_command(label="Shrink / expand", command=self.toggle_compact)
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self.app.quit)
-        for w in (self.frame, top, self.title, self.bottom, self.info, self.pressed, self.dot):
+        for w in (self.frame, top, self.title, self.controls, self.bottom, self.info, self.dot):
             w.bind("<Button-3>", self._popup)
             self._bind_drag(w)
         if self._compact:
@@ -125,11 +144,23 @@ class Overlay:
 
     def _keep_on_top(self) -> None:
         try:
-            self.root.attributes("-topmost", True)
-            self.root.lift()
+            if not is_minimized(self.root.winfo_id()):
+                self.root.attributes("-topmost", True)
+                self.root.lift()
         except tk.TclError:
             return
         self.root.after(1500, self._keep_on_top)
+
+    # -- taskbar -------------------------------------------------------------------
+
+    def _join_taskbar(self) -> None:
+        try:
+            make_taskbar_window(self.root.winfo_id())
+        except tk.TclError:
+            pass
+
+    def minimize(self) -> None:
+        minimize_window(self.root.winfo_id())
 
     # -- modes ---------------------------------------------------------------------
 
@@ -141,19 +172,11 @@ class Overlay:
 
     def _apply_compact(self) -> None:
         if self._compact:
+            self.controls.pack_forget()
             self.bottom.pack_forget()
-            self.btn_mode.pack_forget()
-            self.btn_pause.pack_forget()
-            self.btn_close.pack_forget()
-            self.btn_compact.configure(text="\u25A1")
-            self.title.configure(text="GP", width=3)
         else:
-            self.bottom.pack(fill="x", pady=(3, 0))
-            self.btn_close.pack(side="right")
-            self.btn_mode.pack(side="right", before=self.btn_settings)
-            self.btn_pause.pack(side="right", before=self.btn_mode)
-            self.btn_compact.configure(text="\u2013")
-            self.title.configure(width=0)
+            self.controls.pack(fill="x", pady=(6, 0))
+            self.bottom.pack(fill="x", pady=(5, 0))
         self.refresh(self._last_status, force=True)
 
     def set_opacity(self, value: float) -> None:
@@ -163,12 +186,6 @@ class Overlay:
         self._flash_text = text
         self._flash_until = time.monotonic() + seconds
 
-    def _pause_or_numbers(self) -> None:
-        if self._last_status.input_mode == "keyboard":
-            self.app.toggle_number_mode()
-        else:
-            self.app.toggle_enabled()
-
     # -- status ------------------------------------------------------------------------
 
     def refresh(self, status: EngineStatus, *, force: bool = False) -> None:
@@ -176,11 +193,11 @@ class Overlay:
         if status.error:
             color, title, info = theme.ERR, "Error", status.error
         elif not status.connected:
-            color, title, info = theme.FG_DIM, "No controller", "Connect a gamepad (USB or Bluetooth)"
+            color, title, info = theme.FG_DIM, "No controller", "Connect a controller by USB or Bluetooth"
         elif status.dictating:
-            color, title, info = theme.ACCENT, status.device_name, "Mic · listening"
+            color, title, info = theme.ACCENT, status.device_name, "Listening... let go of Menu when you are done"
         elif not status.enabled:
-            color, title, info = theme.WARN, status.device_name, "Paused - press \u25B6 on the overlay to resume"
+            color, title, info = theme.WARN, status.device_name, "Paused. Press Resume to carry on."
         elif self.app.recording:
             color, title, info = theme.ERR, "Recording macro", "Press any controller button to stop"
         elif status.playing_macro:
@@ -188,44 +205,41 @@ class Overlay:
         else:
             color, title = theme.OK, status.device_name
             if status.input_mode == "keyboard":
-                info = "Keyboard · aim 95% · release to type"
-                if status.number_mode:
-                    info += " \u00b7 NUM"
-                info += " \u00b7 hold Back+Menu 2s = game"
+                aimed = " ".join(slot_label(g) if status.wheel == "numpad" else g for g in (status.left_radial_glyph, status.right_radial_glyph) if g)
+                info = f"Let go to type: {aimed}" if aimed else "Push a stick all the way, then let go to type"
             elif status.input_mode == "game":
-                info = "Game \u00b7 hold Back+Menu 2s to leave"
+                info = "Your game has the controller. Press Back 3 times to leave."
             else:
-                stick = "R-stick arrows" if status.right_stick_mode == "arrows" else "R-stick scroll"
-                info = f"Mouse \u00b7 {stick} \u00b7 hold Menu = mic \u00b7 Back+Menu 2s = game"
+                stick = "sends arrow keys" if status.right_stick_mode == "arrows" else "scrolls"
+                info = f"Right stick {stick}. Hold Menu to dictate. Back 3 times: game."
             if not status.is_controller:
-                info += " \u00b7 generic mapping"
+                info += " (unrecognized controller)"
         if self._flash_text and time.monotonic() < self._flash_until:
             info = self._flash_text
         elif self._flash_text:
             self._flash_text = ""
         self.dot.itemconfigure(self._dot_id, fill=color)
-        if not self._compact:
+        mode = status.input_mode
+        mode_name = _MODE_NAMES.get(mode, "Mouse")
+        if self._compact:
+            # The small version says the one thing worth knowing: what the controller does now.
+            self.title.configure(text=mode_name if color in (theme.OK, theme.ACCENT) else
+                                 ("Paused" if color == theme.WARN else title))
+        else:
             self.title.configure(text=title[:34] if title else "Gamepad Macropad")
             self.info.configure(text=info)
-            if status.input_mode == "keyboard":
-                aimed = " ".join(
-                    g for g in (status.left_radial_glyph, status.right_radial_glyph) if g
-                )
-                self.pressed.configure(text=aimed)
-            else:
-                self.pressed.configure(text=" ".join(sorted(status.pressed))[:28])
-        if status.input_mode == "keyboard":
-            self.btn_pause.configure(
-                text="#",
-                fg=theme.ACCENT if status.number_mode else theme.FG_DIM,
-            )
-        else:
-            self.btn_pause.configure(
-                text="\u25B6" if not status.enabled else "\u23F8",
-                fg=theme.WARN if not status.enabled else theme.FG_DIM,
-            )
-        mode_mark = {"keyboard": "K", "game": "G"}.get(status.input_mode, "M")
-        mode_fg = theme.FG_DIM if status.input_mode == "mouse" else (
-            theme.OK if status.input_mode == "game" else theme.ACCENT
-        )
-        self.btn_mode.configure(text=mode_mark, fg=mode_fg)
+        for name, btn in self.mode_buttons.items():
+            on = name == mode
+            theme.paint_button(btn, bg=theme.ACCENT_DARK if on else theme.BG_RAISED,
+                               fg="#ffffff" if on else theme.FG_DIM)
+        self.btn_pause.configure(text="Pause" if status.enabled else "Resume")
+        theme.paint_button(self.btn_pause, bg=theme.BG, fg=theme.FG if status.enabled else theme.WARN)
+        theme.paint_button(self.btn_numbers, bg=theme.BG, fg=theme.ACCENT if status.number_mode else theme.FG)
+        if mode == "keyboard" and not self.btn_numbers.winfo_manager():
+            self.btn_numbers.pack(side="right", after=self.btn_pause)
+        elif mode != "keyboard" and self.btn_numbers.winfo_manager():
+            self.btn_numbers.pack_forget()
+        window_title = f"Gamepad Macropad - {mode_name}"
+        if window_title != self._window_title:  # shown on the taskbar button
+            self._window_title = window_title
+            self.root.title(window_title)

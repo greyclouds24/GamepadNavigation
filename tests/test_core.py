@@ -14,11 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gamepad_macropad import keys  # noqa: E402
 from gamepad_macropad.config import (  # noqa: E402
     BUTTONS,
+    PADDLES,
     Binding,
     Config,
     Macro,
     load_config,
-    next_input_mode,
+    default_macros,
     save_config,
 )
 from gamepad_macropad.engine import nearest_cardinal, shape_axis, shape_radial  # noqa: E402
@@ -75,17 +76,84 @@ def test_defaults_cover_every_button():
     assert cfg.binding("A").type == "mouse"
     assert cfg.binding("DPAD_UP").repeat is True
     assert cfg.binding("GUIDE").special == "toggle_number_mode"
-    assert cfg.binding("RS").special == "toggle_right_stick_mode"
+    assert (cfg.binding("LS").button, cfg.binding("RS").button) == ("x1", "x2")
+    assert all(cfg.binding(p).type == cfg.keyboard.binding(p).type == "none" for p in PADDLES)
     assert cfg.keyboard.binding("LB").keys == ["a"]
     assert cfg.keyboard.binding("LS").special == "toggle_left_layer"
     assert cfg.keyboard.binding("A").keys == ["space"]
 
 
-def test_input_mode_cycles_mouse_keyboard_game():
-    assert next_input_mode("mouse") == "keyboard"
-    assert next_input_mode("keyboard") == "game"
-    assert next_input_mode("game") == "mouse"
-    assert next_input_mode("nope") == "keyboard"
+def test_wheel_slots_are_unlimited_saved_and_follow_macro_changes():
+    cfg = Config.defaults()
+    cfg.macros["Mine"] = Macro(name="Mine")
+    cfg.keyboard.macro_left = ["Mine", "Ctrl+Z", "Mine"]
+    cfg.keyboard.macro_right = []
+    cfg.keyboard.numpad_left = [str(i % 10) for i in range(30)] + ["enter", "ctrl+c", "A", "+"]
+    again = Config.from_dict(cfg.to_dict())
+    assert again.macro_wheels() == {"left": ("Mine", "Ctrl+Z", "Mine"), "right": ()}
+    assert again.keyboard.numpad_wheels()["left"] == tuple(cfg.keyboard.numpad_left)
+    again.macros["Yours"] = again.macros.pop("Mine")
+    again.rename_macro_refs("Mine", "Yours")
+    assert again.keyboard.macro_left == ["Yours", "Ctrl+Z", "Yours"]
+    again.rename_macro_refs("Yours", "")
+    assert again.keyboard.macro_left == ["Ctrl+Z"]
+    bad = Config.from_dict({"version": 8, "keyboard": {"numpad_left": ["1", "nokey", 5, ""]}})
+    assert bad.keyboard.numpad_left == ["1"]
+
+
+def test_default_macros_are_listed_but_unbound():
+    cfg = Config.defaults()
+    assert list(cfg.macros) == ["Mouse 4", "Mouse 5", "Ctrl+Z", "Ctrl+Y", "Ctrl+W", "Ctrl+T",
+                                "Scroll up", "Scroll down", "Ctrl -", "Ctrl +"]
+    every = [*cfg.bindings.values(), *cfg.keyboard.bindings.values()]
+    assert not [b for b in every if b.type == "macro"]
+    for macro in cfg.macros.values():
+        for step in macro.steps:
+            assert "key" not in step or keys.is_known_token(step["key"])
+    wheels = cfg.macro_wheels()
+    assert wheels["left"] + wheels["right"] == tuple(default_macros())
+
+
+def test_v6_config_gains_macros_and_side_button_stick_clicks(tmp_path):
+    path = tmp_path / "config.json"
+    old = {"LS": {"type": "mouse", "button": "left"},
+           "RS": {"type": "special", "special": "toggle_right_stick_mode"}}
+    custom = {"LS": {"type": "key", "keys": ["f"]}, "RS": {"type": "mouse", "button": "middle"}}
+    path.write_text(json.dumps({
+        "version": 6, "active_device": "aa", "bindings": old, "macros": {"mine": {"steps": []}},
+        "profiles": {"aa": {"bindings": old}, "bb": {"bindings": custom}},
+    }), encoding="utf-8")
+    cfg = load_config(path)
+    for bindings in (cfg.bindings, cfg.profiles["aa"].bindings):
+        assert (bindings["LS"].button, bindings["RS"].button) == ("x1", "x2")
+    assert cfg.profiles["bb"].bindings["LS"].keys == ["f"]
+    assert cfg.profiles["bb"].bindings["RS"].button == "middle"
+    assert "mine" in cfg.macros and set(default_macros()) <= set(cfg.macros)
+    # Deleting a ready-made macro is permanent.
+    del cfg.macros["Ctrl+W"]
+    save_config(cfg, path)
+    assert "Ctrl+W" not in load_config(path).macros
+
+
+def test_macro_rename_and_delete_reach_every_binding_map():
+    cfg = Config.defaults()
+    for bindings in (cfg.bindings, cfg.keyboard.bindings):
+        bindings["B"] = Binding(type="macro", macro="Ctrl+Z")
+    cfg.save_active_profile("aa")
+    maps = [cfg.bindings, cfg.keyboard.bindings, cfg.profiles["aa"].bindings]
+    cfg.rename_macro_refs("Ctrl+Z", "Undo")
+    assert [m["B"].macro for m in maps] == ["Undo"] * 3
+    cfg.rename_macro_refs("Undo", "")
+    assert [m["B"].type for m in maps] == ["none"] * 3
+
+
+def test_wheel_buttons_persist_and_reject_garbage(tmp_path):
+    cfg = Config.defaults()
+    assert (cfg.keyboard.numpad_button, cfg.keyboard.macro_wheel_button) == ("Y", "X")
+    data = cfg.to_dict()
+    data["keyboard"].update(numpad_button="PADDLE2", macro_wheel_button="START")
+    loaded = Config.from_dict(data)
+    assert (loaded.keyboard.numpad_button, loaded.keyboard.macro_wheel_button) == ("PADDLE2", "X")
 
 
 def test_config_roundtrip(tmp_path):
@@ -170,8 +238,8 @@ def test_rs_middle_mouse_migrates_to_stick_mode_toggle(tmp_path):
         "version": 4,
         "bindings": {"RS": {"type": "mouse", "button": "middle"}},
     }), encoding="utf-8")
-    cfg = load_config(path)
-    assert cfg.binding("RS").special == "toggle_right_stick_mode"
+    # v5 turned this into the scroll/arrows toggle, which v7 turns into Mouse 5.
+    assert load_config(path).binding("RS").button == "x2"
     # Already on v5: intentional middle-mouse RS is preserved.
     path.write_text(json.dumps({
         "version": 5,
@@ -184,7 +252,8 @@ def test_binding_describe():
     assert Binding().describe() == "-"
     assert Binding.for_key("ctrl", "z").describe() == "Ctrl+Z"
     assert Binding.for_key("up", repeat=True).describe() == "Up (repeat)"
-    assert Binding.for_mouse("right").describe() == "Mouse right"
+    assert Binding.for_mouse("right").describe() == "Right click"
+    assert Binding.for_mouse("x1").describe() == "Mouse 4 (back)"
     assert Binding(type="macro", macro="x").describe() == "Macro: x"
     assert "Pause" in Binding.for_special("toggle_enabled").describe()
 
@@ -272,6 +341,11 @@ def test_radial_sector_selection():
     assert sel_alt is not None and sel_alt.glyph == "G"
     sel_right_alt = select_side("right", 0.0, -1.0, layer=1)
     assert sel_right_alt is not None and sel_right_alt.glyph == "K"
+
+    # Sectors are centered on their glyph: a hair left of up is still the top one.
+    assert stick_angle_sector(-0.05, -1.0, 6) == 0
+    assert [stick_angle_sector(math.sin(i * math.pi / 5), -math.cos(i * math.pi / 5), 10)
+            for i in range(10)] == list(range(10))
 
     # Clockwise from up: next sector is to the right.
     # Angle near 60° (π/3) → sector 1.

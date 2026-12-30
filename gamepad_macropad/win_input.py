@@ -99,10 +99,21 @@ user32.WindowFromPoint.argtypes = (wintypes.POINT,)
 user32.WindowFromPoint.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-user32.GetForegroundWindow.argtypes = ()
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
-user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetWindowLongW.restype = wintypes.LONG
+user32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
+user32.SetWindowLongW.restype = wintypes.LONG
+user32.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
+user32.GetKeyboardLayout.restype = ctypes.c_void_p
+user32.ToUnicodeEx.argtypes = (
+    wintypes.UINT, wintypes.UINT, ctypes.c_char_p, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT, ctypes.c_void_p,
+)
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.ShowWindow.restype = wintypes.BOOL
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsIconic.restype = wintypes.BOOL
 kernel32.GetCurrentProcessId.argtypes = ()
 kernel32.GetCurrentProcessId.restype = wintypes.DWORD
 winmm.timeBeginPeriod.argtypes = (wintypes.UINT,)
@@ -233,6 +244,29 @@ def type_text(text: str, char_delay: float = 0.0) -> None:
             time.sleep(char_delay)
 
 
+_SHIFT_VKS = frozenset({0x10, 0xA0, 0xA1})
+_TO_UNICODE_KEEP_STATE = 0x4  # do not disturb dead keys the user is composing
+
+
+def slot_from_vks(vks: Iterable[int]) -> str:
+    """Number wheel slot for a captured chord: the character it types, else its key names."""
+    vks = list(vks)
+    plain = [vk for vk in vks if vk not in _SHIFT_VKS]
+    if len(plain) == 1 and plain[0] not in keys.MODIFIER_VKS:
+        state = bytearray(256)
+        if len(plain) != len(vks):
+            state[0x10] = 0x80
+        out = ctypes.create_unicode_buffer(8)
+        scan = user32.MapVirtualKeyW(plain[0], MAPVK_VK_TO_VSC)
+        n = user32.ToUnicodeEx(plain[0], scan, bytes(state), out, 8, _TO_UNICODE_KEEP_STATE,
+                               user32.GetKeyboardLayout(0))
+        if n == 1 and out.value.isprintable() and not out.value.isspace():
+            return out.value
+    # "Ctrl" reads better than "LCtrl"; right Alt stays itself because it can be AltGr.
+    tokens = [keys.vk_to_token(vk if vk == 0xA5 else keys.generic_modifier(vk)) for vk in vks]
+    return "+".join(tokens) if tokens and all(tokens) else ""
+
+
 # --- mouse -------------------------------------------------------------------
 
 def mouse_down(button: str = "left") -> None:
@@ -248,14 +282,6 @@ def mouse_up(button: str = "left") -> None:
 def click(button: str = "left", count: int = 1) -> None:
     down, up, data = _MOUSE_FLAGS[button]
     _send([_mouse(down, data), _mouse(up, data)] * max(1, count))
-
-
-def release_all_mouse_buttons() -> None:
-    for button in MOUSE_BUTTONS:
-        try:
-            mouse_up(button)
-        except OSError:
-            pass
 
 
 def move_relative(dx: int, dy: int) -> None:
@@ -297,18 +323,58 @@ def pid_at_point(x: int, y: int) -> int:
     return int(pid.value)
 
 
-def foreground_pid() -> int:
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return 0
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return int(pid.value)
-
-
 def current_pid() -> int:
     return int(kernel32.GetCurrentProcessId())
 
 
-def is_key_physically_down(vk: int) -> bool:
-    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+WS_SYSMENU = 0x00080000
+WS_MINIMIZEBOX = 0x00020000
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+GA_ROOT = 2
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
+SW_MINIMIZE = 6
+
+
+def _root_hwnd(widget_id: int) -> int:
+    """Top-level window behind a Tk widget id (Tk wraps its toplevels)."""
+    return user32.GetAncestor(widget_id, GA_ROOT) or widget_id
+
+
+def make_no_activate(widget_id: int) -> None:
+    """Keep a window from ever taking keyboard focus from the app being typed into."""
+    hwnd = _root_hwnd(widget_id)
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+
+
+def show_no_activate(widget_id: int) -> None:
+    user32.ShowWindow(_root_hwnd(widget_id), SW_SHOWNOACTIVATE)
+
+
+def hide_window(widget_id: int) -> None:
+    user32.ShowWindow(_root_hwnd(widget_id), SW_HIDE)
+
+
+def make_taskbar_window(widget_id: int) -> None:
+    """Give a frameless window a normal taskbar button that minimizes and restores it."""
+    hwnd = _root_hwnd(widget_id)
+    # The taskbar only looks at these styles when the window is shown.
+    user32.ShowWindow(hwnd, SW_HIDE)
+    style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+    user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_SYSMENU | WS_MINIMIZEBOX)
+    ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, (ex_style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW)
+    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+
+
+def minimize_window(widget_id: int) -> None:
+    user32.ShowWindow(_root_hwnd(widget_id), SW_MINIMIZE)
+
+
+def is_minimized(widget_id: int) -> bool:
+    return bool(user32.IsIconic(_root_hwnd(widget_id)))

@@ -129,6 +129,15 @@ def vk_to_token(vk: int) -> str | None:
     return None
 
 
+def is_valid_slot(slot: str) -> bool:
+    """A number wheel slot: one character to type, or key tokens joined by ``+``."""
+    return len(slot) == 1 or (bool(slot) and all(is_known_token(t) for t in slot.split("+")))
+
+
+def slot_label(slot: str) -> str:
+    return slot if len(slot) <= 1 else chord_label(slot.split("+"))
+
+
 def generic_modifier(vk: int) -> int:
     """Collapse a side-specific modifier VK to its generic VK (for display)."""
     return {

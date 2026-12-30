@@ -32,31 +32,23 @@ REQUIRED_WHEEL_GLYPHS: frozenset[str] = frozenset(
 LEFT_NUMBERS: tuple[str, ...] = ("1", "2", "3", "4", "5", ".")
 RIGHT_NUMBERS: tuple[str, ...] = ("6", "7", "8", "9", "0", "-")
 
+# Numpad wheels (hold Y): digits on the left, number symbols on the right.
+NUMPAD_WHEELS: dict[str, tuple[str, ...]] = {
+    "left": ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9"),
+    "right": ("+", "-", "*", "/", "=", ".", ",", "(", ")", "%"),
+}
+
 SIDES = ("left", "right")
-LAYER_KEYS = ("left", "left_alt", "right", "right_alt")
 
 # Aim must reach this fraction of full deflection before a sector is selected.
 AIM_THRESHOLD = 0.95
 # After aiming, releasing below this commits the selected glyph.
 RELEASE_THRESHOLD = 0.45
-
-# Back-compat aliases used by the settings legend / older tests.
-RADIAL_LETTERS: dict[str, tuple[str, ...]] = {
-    "left": LEFT_LAYERS[0],
-    "right": RIGHT_LAYERS[0],
-    "left_alt": LEFT_LAYERS[1],
-    "right_alt": RIGHT_LAYERS[1],
-}
-RADIAL_NUMBERS: dict[str, tuple[str, ...]] = {
-    "left": LEFT_NUMBERS,
-    "right": RIGHT_NUMBERS,
-}
-RADIAL_LABELS: dict[str, str] = {
-    "left": "Left stick (default)",
-    "left_alt": "Left stick (LS click)",
-    "right": "Right stick (default)",
-    "right_alt": "Right stick (RS click)",
-}
+# How far past its border (as a fraction of a sector) the stick must go to leave the selected
+# sector, at 100% stickiness. Stops wobble near a border from flipping to the neighbour.
+# Must stay below 0.5, or the neighbour's own center would not select it.
+MAX_STICKY_MARGIN = 0.45
+DEFAULT_STICKINESS = 55.0  # percent
 
 
 @dataclass(frozen=True)
@@ -121,10 +113,6 @@ def normalize_layer(values: object, *, fallback: tuple[str, ...] | list[str]) ->
     return out
 
 
-def layers_tuple(left: list[str], left_alt: list[str]) -> tuple[tuple[str, ...], ...]:
-    return (tuple(left), tuple(left_alt))
-
-
 def collect_glyphs(
     left: list[str],
     left_alt: list[str],
@@ -175,10 +163,13 @@ def items_for(
     return layers[max(0, min(layer, len(layers) - 1))]
 
 
-def stick_angle_sector(x: float, y: float, n: int, *, deadzone: float = AIM_THRESHOLD) -> int | None:
+def stick_angle_sector(x: float, y: float, n: int, *, deadzone: float = AIM_THRESHOLD,
+                       current: int | None = None,
+                       stickiness: float = DEFAULT_STICKINESS) -> int | None:
     """Map stick (SDL y+ down) to sector index 0..n-1, or None if below threshold.
 
-    Sector 0 is centered on stick-up, then clockwise.
+    Sector 0 is centered on stick-up, then clockwise. ``current`` is the sector already
+    selected, if any; it is kept until the stick is clearly inside another one.
     """
     if n <= 0:
         return None
@@ -186,8 +177,14 @@ def stick_angle_sector(x: float, y: float, n: int, *, deadzone: float = AIM_THRE
     if mag < deadzone:
         return None
     # atan2(x, -y): up (0,-1) → 0; right (1,0) → π/2.
+    # Rounding (not truncating) keeps each sector centered on its drawn glyph.
     angle = math.atan2(x, -y) % (2.0 * math.pi)
-    return int(angle / (2.0 * math.pi / n)) % n
+    position = angle / (2.0 * math.pi / n)
+    if current is not None and 0 <= current < n:
+        offset = (position - current + n / 2.0) % n - n / 2.0
+        if abs(offset) <= 0.5 + MAX_STICKY_MARGIN * max(0.0, min(100.0, stickiness)) / 100.0:
+            return current
+    return int(position + 0.5) % n
 
 
 def select_side(
@@ -199,11 +196,17 @@ def select_side(
     number_mode: bool = False,
     aim_threshold: float = AIM_THRESHOLD,
     layers: tuple[tuple[str, ...], ...] | None = None,
+    items: tuple[str, ...] | None = None,
+    current: int | None = None,
+    stickiness: float = DEFAULT_STICKINESS,
 ) -> RadialSelection | None:
-    items = items_for(side, layer=layer, number_mode=number_mode, layers=layers)
+    """Selection for one stick. ``items`` overrides the letter / number wheel."""
+    if items is None:
+        items = items_for(side, layer=layer, number_mode=number_mode, layers=layers)
     if not items:
         return None
-    idx = stick_angle_sector(x, y, len(items), deadzone=aim_threshold)
+    idx = stick_angle_sector(x, y, len(items), deadzone=aim_threshold, current=current,
+                             stickiness=stickiness)
     if idx is None:
         return None
     return RadialSelection(side=side, index=idx, glyph=items[idx], layer=layer)

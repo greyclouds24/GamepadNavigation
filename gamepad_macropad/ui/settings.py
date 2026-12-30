@@ -1,4 +1,4 @@
-"""Settings window: buttons, sticks, macros, general."""
+"""Settings window: mouse mode, sticks, keyboard mode, wheels, macros, general."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from .. import __version__
 from ..config import (
     BUTTON_LABELS,
     BUTTONS,
+    PADDLES,
+    WHEEL_BUTTONS,
     Binding,
     Config,
     Macro,
@@ -30,9 +32,26 @@ from . import theme
 from .binding_dialog import BindingDialog
 from .dialogs import confirm, labeled_scale
 from .macro_dialog import MacroDialog
+from .wheel_editor import MacroWheelEditor, NumberWheelEditor
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..app import App
+
+
+# Rows in the Buttons list for moving the sticks, next to (not mixed with) their clicks.
+_STICK_ROWS = {"STICK_LEFT": "Left stick (move)", "STICK_RIGHT": "Right stick (move)"}
+_WHEEL_OFF = "Off"
+
+
+def _button_rows() -> list[str]:
+    rows: list[str] = []
+    for name in BUTTONS:
+        if name == "LS":
+            rows.append("STICK_LEFT")
+        elif name == "RS":
+            rows.append("STICK_RIGHT")
+        rows.append(name)
+    return rows
 
 
 class SettingsWindow(tk.Toplevel):
@@ -47,6 +66,7 @@ class SettingsWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._save_job: str | None = None
         self._last_pressed: frozenset[str] = frozenset()
+        self._paddles: frozenset[str] = app.engine.status().paddles
         self._last_stick_sample: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._loading_vars = False
 
@@ -55,15 +75,18 @@ class SettingsWindow(tk.Toplevel):
         self.tab_buttons = ttk.Frame(self.nb, padding=12)
         self.tab_sticks = ttk.Frame(self.nb, padding=12)
         self.tab_keyboard = ttk.Frame(self.nb, padding=12)
+        self.tab_wheels = ttk.Frame(self.nb, padding=12)
         self.tab_macros = ttk.Frame(self.nb, padding=12)
         self.tab_general = ttk.Frame(self.nb, padding=12)
-        self.nb.add(self.tab_buttons, text="  Buttons  ")
-        self.nb.add(self.tab_sticks, text="  Sticks  ")
-        self.nb.add(self.tab_keyboard, text="  Keyboard  ")
-        self.nb.add(self.tab_macros, text="  Macros  ")
-        self.nb.add(self.tab_general, text="  General  ")
+        self.nb.add(self.tab_buttons, text="Mouse mode")
+        self.nb.add(self.tab_sticks, text="Sticks")
+        self.nb.add(self.tab_keyboard, text="Keyboard mode")
+        self.nb.add(self.tab_wheels, text="Wheels")
+        self.nb.add(self.tab_macros, text="Macros")
+        self.nb.add(self.tab_general, text="General")
         self._build_buttons()
         self._build_sticks()
+        self._build_wheels()
         self._build_keyboard()
         self._build_macros()
         self._build_general()
@@ -83,6 +106,7 @@ class SettingsWindow(tk.Toplevel):
         return self.app.config
 
     def close(self) -> None:
+        self.number_wheels.cancel_pick()
         if self._save_job is not None:
             self.after_cancel(self._save_job)
             self._save_job = None
@@ -105,16 +129,16 @@ class SettingsWindow(tk.Toplevel):
 
     def _build_buttons(self) -> None:
         t = self.tab_buttons
-        ttk.Label(t, text="Button bindings", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(t, text="Double-click a row (or select it and press Edit) to change its binding. "
-                          "Controller mouse and buttons keep working while this window is open.",
+        ttk.Label(t, text="What each button does in mouse mode", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(t, text="Double-click a row to change it or its hold time. Press a button on the controller to see its row light up. "
+                          "Back paddles show up here once the controller reports them.",
                   style="Dim.TLabel", wraplength=theme.px(700), justify="left").pack(anchor="w", pady=(0, 8))
         frame = ttk.Frame(t)
         frame.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(frame, columns=("button", "action"), show="headings", selectmode="browse")
-        self.tree.heading("button", text="Controller button")
-        self.tree.heading("action", text="Action")
-        self.tree.column("button", width=200, anchor="w")
+        self.tree.heading("button", text="Controller button", anchor="w")
+        self.tree.heading("action", text="What it does", anchor="w")
+        self.tree.column("button", width=230, anchor="w")
         self.tree.column("action", width=420, anchor="w")
         self.tree.tag_configure("pressed", background="#2b4a5c")
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
@@ -123,8 +147,6 @@ class SettingsWindow(tk.Toplevel):
         sb.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda e: self._edit_selected())
         self.tree.bind("<Return>", lambda e: self._edit_selected())
-        for name in BUTTONS:
-            self.tree.insert("", "end", iid=name, values=(BUTTON_LABELS.get(name, name), ""))
         row = ttk.Frame(t)
         row.pack(fill="x", pady=(8, 0))
         ttk.Button(row, text="Edit...", style="Accent.TButton", command=self._edit_selected).pack(side="left")
@@ -132,9 +154,56 @@ class SettingsWindow(tk.Toplevel):
         ttk.Button(row, text="Reset all to defaults", command=self._reset_bindings).pack(side="right")
         self._refresh_bindings()
 
+    def _row_visible(self, name: str) -> bool:
+        """Paddle rows stay hidden until the pad has them or something is bound to them."""
+        return (
+            name not in PADDLES
+            or name in self._paddles
+            or self.cfg.binding(name).type != "none"
+            or self.cfg.keyboard.binding(name).type != "none"
+        )
+
+    def _set_rows(self, tree: ttk.Treeview, rows: list[tuple[str, str, str]]) -> None:
+        """Show exactly ``rows`` (iid, label, action), keeping selection when nothing moved."""
+        iids = tuple(iid for iid, _label, _action in rows)
+        if tree.get_children() != iids:
+            tree.delete(*tree.get_children())
+            for iid in iids:
+                tree.insert("", "end", iid=iid)
+        for iid, label, action in rows:
+            tree.item(iid, values=(label, action))
+
+    def _hold_note(self, name: str, binding: Binding) -> str:
+        """What holding the button does, and the hold time if one is set."""
+        kb = self.cfg.keyboard
+        after = f"{binding.hold_after:g}s" if binding.hold_after else ""
+        if name == kb.numpad_button:
+            return f"   (hold {after}: number wheel)".replace(" :", ":")
+        if name == kb.macro_wheel_button:
+            return f"   (hold {after}: macro wheel)".replace(" :", ":")
+        if after and name == "START":
+            return f"   (hold {after}: dictate)"
+        return f"   (hold starts after {after})" if after else ""
+
     def _refresh_bindings(self) -> None:
-        for name in BUTTONS:
-            self.tree.item(name, values=(BUTTON_LABELS.get(name, name), self.cfg.binding(name).describe()))
+        arrows = self.app.engine.right_stick_mode == "arrows"
+        moves = {
+            "STICK_LEFT": "Move the mouse cursor",
+            "STICK_RIGHT": "Arrow keys" if arrows else "Scroll wheel",
+        }
+        self._set_rows(self.tree, [
+            (name, _STICK_ROWS[name], moves[name]) if name in _STICK_ROWS
+            else (name, BUTTON_LABELS[name], self.cfg.binding(name).describe() + self._hold_note(name, self.cfg.binding(name)))
+            for name in _button_rows() if self._row_visible(name)
+        ])
+
+    def _bindings_edited(self) -> None:
+        """A binding changed: save, and update everything that lists bindings."""
+        self.app.config_changed()
+        self._refresh_bindings()
+        self._refresh_keyboard_bindings()
+        self._refresh_macros()
+        self.app.sync_radial_hud()
 
     def _selected_button(self) -> str | None:
         sel = self.tree.selection()
@@ -144,28 +213,28 @@ class SettingsWindow(tk.Toplevel):
         name = self._selected_button()
         if name is None:
             return
+        if name in _STICK_ROWS:
+            self.nb.select(self.tab_sticks)
+            return
 
         def saved(binding: Binding) -> None:
             self.cfg.bindings[name] = binding
-            self.app.config_changed()
-            self._refresh_bindings()
+            self._bindings_edited()
 
         BindingDialog(self, self.app, name, self.cfg.binding(name), saved).show()
 
     def _clear_selected(self) -> None:
         name = self._selected_button()
-        if name is None:
+        if name is None or name in _STICK_ROWS:
             return
         self.cfg.bindings[name] = Binding()
-        self.app.config_changed()
-        self._refresh_bindings()
+        self._bindings_edited()
 
     def _reset_bindings(self) -> None:
         if not confirm(self, "Reset bindings", "Replace every button binding with the defaults?"):
             return
         self.cfg.bindings = Config.defaults().bindings
-        self.app.config_changed()
-        self._refresh_bindings()
+        self._bindings_edited()
 
     # ======================================================================
     # Sticks tab
@@ -181,22 +250,22 @@ class SettingsWindow(tk.Toplevel):
         viz = ttk.Frame(top)
         viz.pack(side="right", padx=(16, 0))
 
-        pf = ttk.LabelFrame(left, text="Left stick - cursor", padding=10)
+        pf = ttk.LabelFrame(left, text="Left stick: mouse cursor", padding=10)
         pf.pack(fill="x")
         self.v_speed = tk.DoubleVar(value=p.speed)
         self.v_accel = tk.DoubleVar(value=p.acceleration)
         self.v_dz = tk.DoubleVar(value=p.deadzone)
         self.v_prec = tk.DoubleVar(value=p.precision_scale)
         self.v_inv_y = tk.BooleanVar(value=p.invert_y)
-        labeled_scale(pf, "Speed (px/s)", self.v_speed, 200, 5000, fmt="{:.0f}", row=0, command=self._sticks_changed)
-        labeled_scale(pf, "Response curve", self.v_accel, 1.0, 20.0, row=1, command=self._sticks_changed)
-        labeled_scale(pf, "Dead zone", self.v_dz, 0.0, 0.5, row=2, command=self._sticks_changed)
-        labeled_scale(pf, "Sub-rim speed (precision band)", self.v_prec, 0.05, 1.0, row=3,
+        labeled_scale(pf, "Top speed", self.v_speed, 200, 5000, fmt="{:.0f}", row=0, command=self._sticks_changed)
+        labeled_scale(pf, "Slow start", self.v_accel, 1.0, 20.0, row=1, command=self._sticks_changed)
+        labeled_scale(pf, "Ignore small movements", self.v_dz, 0.0, 0.5, row=2, command=self._sticks_changed)
+        labeled_scale(pf, "Speed before the edge", self.v_prec, 0.05, 1.0, row=3,
                       command=self._sticks_changed)
-        ttk.Checkbutton(pf, text="Invert vertical", variable=self.v_inv_y, command=self._sticks_changed).grid(
+        ttk.Checkbutton(pf, text="Flip up / down", variable=self.v_inv_y, command=self._sticks_changed).grid(
             row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        sf = ttk.LabelFrame(left, text="Right stick - scroll wheel (RS click toggles arrows)", padding=10)
+        sf = ttk.LabelFrame(left, text="Right stick: scrolling", padding=10)
         sf.pack(fill="x", pady=(10, 0))
         self.v_sspeed = tk.DoubleVar(value=s.speed)
         self.v_hspeed = tk.DoubleVar(value=s.horizontal_speed)
@@ -206,20 +275,23 @@ class SettingsWindow(tk.Toplevel):
         self.v_horiz = tk.BooleanVar(value=s.horizontal_enabled)
         self.v_inv_v = tk.BooleanVar(value=s.invert_vertical)
         self.v_inv_h = tk.BooleanVar(value=s.invert_horizontal)
-        labeled_scale(sf, "Vertical speed (notches/s)", self.v_sspeed, 1, 60, fmt="{:.0f}", row=0,
+        labeled_scale(sf, "Up / down speed", self.v_sspeed, 1, 60, fmt="{:.0f}", row=0,
                       command=self._sticks_changed)
-        labeled_scale(sf, "Horizontal speed", self.v_hspeed, 1, 60, fmt="{:.0f}", row=1, command=self._sticks_changed)
-        labeled_scale(sf, "Dead zone", self.v_sdz, 0.0, 0.6, row=2, command=self._sticks_changed)
-        labeled_scale(sf, "Response curve", self.v_saccel, 1.0, 20.0, row=3, command=self._sticks_changed)
+        labeled_scale(sf, "Left / right speed", self.v_hspeed, 1, 60, fmt="{:.0f}", row=1, command=self._sticks_changed)
+        labeled_scale(sf, "Ignore small movements", self.v_sdz, 0.0, 0.6, row=2, command=self._sticks_changed)
+        labeled_scale(sf, "Slow start", self.v_saccel, 1.0, 20.0, row=3, command=self._sticks_changed)
         checks = ttk.Frame(sf)
         checks.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Checkbutton(checks, text="Smooth scrolling", variable=self.v_smooth, command=self._sticks_changed).grid(
             row=0, column=0, sticky="w", padx=(0, 12))
-        ttk.Checkbutton(checks, text="Horizontal scroll (left/right)", variable=self.v_horiz,
+        ttk.Checkbutton(checks, text="Scroll left / right too", variable=self.v_horiz,
                         command=self._sticks_changed).grid(row=0, column=1, sticky="w")
-        ttk.Checkbutton(checks, text="Invert vertical", variable=self.v_inv_v, command=self._sticks_changed).grid(
+        self.v_arrows = tk.BooleanVar(value=self.app.engine.right_stick_mode == "arrows")
+        ttk.Checkbutton(checks, text="Send arrow keys instead of scrolling", variable=self.v_arrows,
+                        command=self._arrows_changed).grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(checks, text="Flip up / down", variable=self.v_inv_v, command=self._sticks_changed).grid(
             row=1, column=0, sticky="w", padx=(0, 12))
-        ttk.Checkbutton(checks, text="Invert horizontal", variable=self.v_inv_h, command=self._sticks_changed).grid(
+        ttk.Checkbutton(checks, text="Flip left / right", variable=self.v_inv_h, command=self._sticks_changed).grid(
             row=1, column=1, sticky="w")
 
         ttk.Label(viz, text="Live", style="Dim.TLabel").pack()
@@ -241,6 +313,13 @@ class SettingsWindow(tk.Toplevel):
                                                                   fill=theme.ACCENT, outline="")
             self.canvas.create_text(cx, cy + r + px(11), text=label, fill=theme.FG_DIM, font=theme.FONT_SMALL)
         ttk.Button(t, text="Reset stick settings", command=self._reset_sticks).pack(anchor="e", pady=(10, 0))
+
+    def _arrows_changed(self) -> None:
+        self.app.engine.set_right_stick_mode("arrows" if self.v_arrows.get() else "wheel")
+
+    def on_right_stick_mode_changed(self) -> None:
+        self.v_arrows.set(self.app.engine.right_stick_mode == "arrows")
+        self._refresh_bindings()
 
     def _load_stick_vars(self) -> None:
         """Push current config stick settings into the UI controls."""
@@ -309,18 +388,16 @@ class SettingsWindow(tk.Toplevel):
         c.coords(self._viz_items[f"out{index}"], ox - px(6), oy - px(6), ox + px(6), oy + px(6))
 
     # ======================================================================
-    # Keyboard (radial) tab
+    # Keyboard mode and Wheels tabs
     # ======================================================================
 
-    def _build_keyboard(self) -> None:
-        t = self.tab_keyboard
-        ttk.Label(t, text="Keyboard mode (dual radials)", style="Title.TLabel").pack(anchor="w")
+    def _build_wheels(self) -> None:
+        t = self.tab_wheels
+        ttk.Label(t, text="On-screen wheels", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             t,
-            text="Back switches mouse ↔ keyboard. Hold Back and Menu together for 2 seconds to "
-                 "enter or leave game mode. Both stick wheels are always live: push a stick past "
-                 "95% to aim a letter, then release toward center to type it. Buttons below can "
-                 "be any keyboard key or a macro.",
+            text="Push a stick all the way toward a letter, then let go to type it. Click a stick to swap "
+                 "to its second set of letters.",
             style="Dim.TLabel", wraplength=theme.px(700), justify="left",
         ).pack(anchor="w", pady=(0, 8))
 
@@ -328,18 +405,62 @@ class SettingsWindow(tk.Toplevel):
         opts.pack(fill="x", pady=(0, 8))
         self.v_hud = tk.BooleanVar(value=self.cfg.keyboard.show_hud)
         ttk.Checkbutton(
-            opts, text="Show radial graphic (bottom center) while in keyboard mode",
+            opts, text="Show the letter wheels on screen in keyboard mode",
             variable=self.v_hud, command=self._keyboard_opts_changed,
         ).pack(anchor="w")
+        holds = ttk.Frame(opts)
+        holds.pack(anchor="w", pady=(4, 0))
+        self._wheel_choices = ["", *WHEEL_BUTTONS]
+        names = [_WHEEL_OFF, *(BUTTON_LABELS[b] for b in WHEEL_BUTTONS)]
+        self._wheel_combos: dict[str, ttk.Combobox] = {}
+        for column, (key, label) in enumerate((
+            ("numpad_button", "Hold for number wheel"), ("macro_wheel_button", "Hold for macro wheel"),
+        )):
+            ttk.Label(holds, text=label).grid(row=0, column=column * 2, padx=(0 if column == 0 else 16, 6))
+            combo = ttk.Combobox(holds, values=names, state="readonly", width=22)
+            combo.grid(row=0, column=column * 2 + 1)
+            combo.bind("<<ComboboxSelected>>", lambda _e, k=key: self._wheel_button_changed(k))
+            self._wheel_combos[key] = combo
+        self._load_wheel_buttons()
+        sticky = ttk.Frame(opts)
+        sticky.pack(fill="x", pady=(8, 0))
+        self.v_sticky = tk.DoubleVar(value=self.cfg.keyboard.wheel_stickiness)
+        labeled_scale(sticky, "Wheel stickiness", self.v_sticky, 0, 100, fmt="{:.0f}%",
+                      command=self._stickiness_changed)
+        ttk.Label(
+            opts, text="Higher holds your selection more firmly when the stick is near the next one. 0% switches "
+                       "right at the border. Works on the letter, number and macro wheels.",
+            style="Dim.TLabel", wraplength=theme.px(700), justify="left",
+        ).pack(anchor="w")
 
-        wheels = ttk.LabelFrame(t, text="Letter wheels (clockwise from stick-up)", padding=10)
+        pages = ttk.Notebook(t)
+        pages.pack(fill="both", expand=True, pady=(4, 0))
+        letters = ttk.Frame(pages, padding=10)
+        self.number_wheels = NumberWheelEditor(
+            pages, load=lambda side: getattr(self.cfg.keyboard, f"numpad_{side}"),
+            save=lambda side, slots: self._save_slots("numpad", side, slots),
+            defaults=lambda side: getattr(Config.defaults().keyboard, f"numpad_{side}"),
+        )
+        self.macro_wheels = MacroWheelEditor(
+            pages, names=lambda: sorted(self.cfg.macros),
+            load=lambda side: list(self.cfg.macro_wheels()[side]),
+            save=lambda side, slots: self._save_slots("macro", side, slots),
+            defaults=lambda side: getattr(Config.defaults().keyboard, f"macro_{side}"),
+        )
+        pages.add(self.macro_wheels, text="Macro wheel")
+        pages.add(self.number_wheels, text="Number wheel")
+        pages.add(letters, text="Letter wheels")
+        pages.bind("<<NotebookTabChanged>>", lambda _e: self.number_wheels.cancel_pick())
+        self.wheel_pages = pages
+
+        wheels = ttk.LabelFrame(letters, text="Letters (clockwise, starting at the top)", padding=10)
         wheels.pack(fill="x", pady=(0, 8))
         self._wheel_entries: dict[str, list[tk.Entry]] = {}
         rows = (
-            ("left", "Left default"),
-            ("left_alt", "Left alt (LS click)"),
-            ("right", "Right default"),
-            ("right_alt", "Right alt (RS click)"),
+            ("left", "Left stick"),
+            ("left_alt", "Left, after click"),
+            ("right", "Right stick"),
+            ("right_alt", "Right, after click"),
         )
         for r, (key, label) in enumerate(rows):
             ttk.Label(wheels, text=label, width=20).grid(row=r, column=0, sticky="w", pady=3)
@@ -363,34 +484,37 @@ class SettingsWindow(tk.Toplevel):
         btns = ttk.Frame(wheels)
         btns.grid(row=len(rows) + 1, column=0, columnspan=SECTORS + 1, sticky="ew", pady=(10, 0))
         self.btn_save_wheels = ttk.Button(
-            btns, text="Save letter layout", style="Accent.TButton", command=self._save_wheel_layout,
+            btns, text="Save letters", style="Accent.TButton", command=self._save_wheel_layout,
         )
         self.btn_save_wheels.pack(side="left")
         ttk.Button(btns, text="Reset to defaults", command=self._reset_wheel_layout).pack(side="left", padx=(8, 0))
-        ttk.Button(btns, text="Revert unsaved", command=self._load_wheel_entries).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Undo changes", command=self._load_wheel_entries).pack(side="left", padx=(8, 0))
 
-        nums = ttk.LabelFrame(t, text="Number mode (fixed)", padding=10)
+        nums = ttk.LabelFrame(letters, text="Number mode on the letter wheels (cannot be changed)", padding=10)
         nums.pack(fill="x", pady=(0, 8))
         ttk.Label(
             nums,
-            text=f"Left: {' '.join(LEFT_NUMBERS)}    Right: {' '.join(RIGHT_NUMBERS)}",
+            text=f"{' '.join(LEFT_NUMBERS)}   |   {' '.join(RIGHT_NUMBERS)}",
             style="Dim.TLabel",
         ).pack(anchor="w")
 
-        actions = ttk.LabelFrame(t, text="Button actions in keyboard mode", padding=10)
-        actions.pack(fill="both", expand=True, pady=(0, 0))
+        self._load_wheel_entries()
+
+    def _build_keyboard(self) -> None:
+        t = self.tab_keyboard
+        ttk.Label(t, text="What each button does in keyboard mode", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
-            actions,
-            text="Double-click a button to assign a keyboard key or a macro. "
-                 "Leave Back, Menu, and Guide empty to keep mode switch, dictation, and number mode. "
-                 "Hold Menu to dictate.",
-            style="Dim.TLabel", wraplength=theme.px(680), justify="left",
-        ).pack(anchor="w", pady=(0, 6))
-        frame = ttk.Frame(actions)
+            t,
+            text="Double-click a row to change it or its hold time. The sticks type letters; see the Wheels tab. "
+                 "Rows with a dash have no keyboard action of their own. Leave Back and Menu that way to keep "
+                 "mode switching and dictation.",
+            style="Dim.TLabel", wraplength=theme.px(700), justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        frame = ttk.Frame(t)
         frame.pack(fill="both", expand=True)
-        self.kb_tree = ttk.Treeview(frame, columns=("button", "action"), show="headings", selectmode="browse", height=8)
-        self.kb_tree.heading("button", text="Controller button")
-        self.kb_tree.heading("action", text="Keyboard-mode action")
+        self.kb_tree = ttk.Treeview(frame, columns=("button", "action"), show="headings", selectmode="browse")
+        self.kb_tree.heading("button", text="Controller button", anchor="w")
+        self.kb_tree.heading("action", text="What it does", anchor="w")
         self.kb_tree.column("button", width=200, anchor="w")
         self.kb_tree.column("action", width=420, anchor="w")
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.kb_tree.yview)
@@ -399,14 +523,11 @@ class SettingsWindow(tk.Toplevel):
         sb.pack(side="right", fill="y")
         self.kb_tree.bind("<Double-1>", lambda e: self._edit_keyboard_binding())
         self.kb_tree.bind("<Return>", lambda e: self._edit_keyboard_binding())
-        for name in BUTTONS:
-            self.kb_tree.insert("", "end", iid=f"kb-{name}", values=(BUTTON_LABELS.get(name, name), ""))
-        row = ttk.Frame(actions)
+        row = ttk.Frame(t)
         row.pack(fill="x", pady=(8, 0))
         ttk.Button(row, text="Edit...", style="Accent.TButton", command=self._edit_keyboard_binding).pack(side="left")
         ttk.Button(row, text="Clear", command=self._clear_keyboard_binding).pack(side="left", padx=(6, 0))
         ttk.Button(row, text="Reset keyboard actions", command=self._reset_keyboard_bindings).pack(side="right")
-        self._load_wheel_entries()
         self._refresh_keyboard_bindings()
 
     def _read_wheel_draft(self) -> dict[str, list[str]]:
@@ -481,6 +602,30 @@ class SettingsWindow(tk.Toplevel):
         self.app.config_changed()
         self.app.sync_radial_hud()
 
+    def _load_wheel_buttons(self) -> None:
+        for key, combo in self._wheel_combos.items():
+            combo.current(self._wheel_choices.index(getattr(self.cfg.keyboard, key)))
+
+    def _wheel_button_changed(self, key: str) -> None:
+        kb = self.cfg.keyboard
+        chosen = self._wheel_choices[self._wheel_combos[key].current()]
+        setattr(kb, key, chosen)
+        # One button can only open one wheel: the last choice wins.
+        other = "macro_wheel_button" if key == "numpad_button" else "numpad_button"
+        if chosen and getattr(kb, other) == chosen:
+            setattr(kb, other, "")
+        self._load_wheel_buttons()
+        self._bindings_edited()
+
+    def _save_slots(self, wheel: str, side: str, slots: list[str]) -> None:
+        setattr(self.cfg.keyboard, f"{wheel}_{side}", slots)
+        self.app.config_changed()
+
+    def _stickiness_changed(self) -> None:
+        self.cfg.keyboard.wheel_stickiness = round(float(self.v_sticky.get()))
+        self.app.config_changed(persist=False)
+        self._schedule_save()
+
     def _keyboard_opts_changed(self) -> None:
         self.cfg.keyboard.show_hud = bool(self.v_hud.get())
         self.app.config_changed()
@@ -491,18 +636,18 @@ class SettingsWindow(tk.Toplevel):
         if binding.type != "none":
             return binding.describe()
         if name == "START":
-            return "—   hold = mic, tap = settings"
+            return "—   hold: dictate, tap: settings"
         fallback = self.cfg.binding(name)
         if fallback.type == "special":
             return f"—   {fallback.describe()}"
         return "—"
 
     def _refresh_keyboard_bindings(self) -> None:
-        for name in BUTTONS:
-            self.kb_tree.item(
-                f"kb-{name}",
-                values=(BUTTON_LABELS.get(name, name), self._keyboard_action_label(name)),
-            )
+        self._set_rows(self.kb_tree, [
+            (f"kb-{name}", BUTTON_LABELS[name],
+             self._keyboard_action_label(name) + self._hold_note(name, self.cfg.keyboard.binding(name)))
+            for name in BUTTONS if self._row_visible(name)
+        ])
 
     def _selected_keyboard_button(self) -> str | None:
         sel = self.kb_tree.selection()
@@ -519,9 +664,7 @@ class SettingsWindow(tk.Toplevel):
             if binding.type not in ("none", "key", "macro", "special"):
                 return
             self.cfg.keyboard.bindings[name] = binding
-            self.app.config_changed()
-            self._refresh_keyboard_bindings()
-            self.app.sync_radial_hud()
+            self._bindings_edited()
 
         BindingDialog(
             self, self.app, name, self.cfg.keyboard.binding(name), saved,
@@ -534,17 +677,13 @@ class SettingsWindow(tk.Toplevel):
         if name is None:
             return
         self.cfg.keyboard.bindings[name] = Binding()
-        self.app.config_changed()
-        self._refresh_keyboard_bindings()
-        self.app.sync_radial_hud()
+        self._bindings_edited()
 
     def _reset_keyboard_bindings(self) -> None:
         if not confirm(self, "Reset keyboard actions", "Replace every keyboard-mode button action with the defaults?"):
             return
         self.cfg.keyboard.bindings = Config.defaults().keyboard.bindings
-        self.app.config_changed()
-        self._refresh_keyboard_bindings()
-        self.app.sync_radial_hud()
+        self._bindings_edited()
 
     # ======================================================================
     # Macros tab
@@ -553,14 +692,15 @@ class SettingsWindow(tk.Toplevel):
     def _build_macros(self) -> None:
         t = self.tab_macros
         ttk.Label(t, text="Macros", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(t, text="Recorded key/mouse sequences. Assign one to a button from the Buttons tab.",
-                  style="Dim.TLabel").pack(anchor="w", pady=(0, 8))
+        ttk.Label(t, text="Shortcuts and recordings you can put on a button from the Mouse mode or Keyboard mode tab. "
+                          "Choose which ones are on the macro wheel in the Wheels tab.",
+                  style="Dim.TLabel", wraplength=theme.px(700), justify="left").pack(anchor="w", pady=(0, 8))
         frame = ttk.Frame(t)
         frame.pack(fill="both", expand=True)
         self.macro_tree = ttk.Treeview(frame, columns=("name", "summary", "used"), show="headings", selectmode="browse")
-        self.macro_tree.heading("name", text="Name")
-        self.macro_tree.heading("summary", text="Contents")
-        self.macro_tree.heading("used", text="Bound to")
+        self.macro_tree.heading("name", text="Name", anchor="w")
+        self.macro_tree.heading("summary", text="What it does", anchor="w")
+        self.macro_tree.heading("used", text="Used by", anchor="w")
         self.macro_tree.column("name", width=180)
         self.macro_tree.column("summary", width=320)
         self.macro_tree.column("used", width=120)
@@ -578,11 +718,13 @@ class SettingsWindow(tk.Toplevel):
         self._refresh_macros()
 
     def _refresh_macros(self) -> None:
+        self.macro_wheels.refresh()
         self.macro_tree.delete(*self.macro_tree.get_children())
         used: dict[str, list[str]] = {}
-        for btn, binding in self.cfg.bindings.items():
-            if binding.type == "macro" and binding.macro:
-                used.setdefault(binding.macro, []).append(btn)
+        for bindings, suffix in ((self.cfg.bindings, ""), (self.cfg.keyboard.bindings, " (keyboard)")):
+            for btn, binding in bindings.items():
+                if binding.type == "macro" and binding.macro:
+                    used.setdefault(binding.macro, []).append(btn + suffix)
         for name in sorted(self.cfg.macros):
             macro = self.cfg.macros[name]
             self.macro_tree.insert("", "end", iid=name, values=(name, summarize(macro), ", ".join(used.get(name, []))))
@@ -606,8 +748,7 @@ class SettingsWindow(tk.Toplevel):
 
         def saved(updated: Macro) -> None:
             self.app.replace_macro(old_name, updated)
-            self._refresh_macros()
-            self._refresh_bindings()
+            self._bindings_edited()
 
         MacroDialog(self, self.app, macro, saved, existing_names=set(self.cfg.macros)).show()
 
@@ -623,8 +764,7 @@ class SettingsWindow(tk.Toplevel):
         if not confirm(self, "Delete macro", f'Delete macro "{macro.name}"? Buttons using it will be cleared.'):
             return
         self.app.delete_macro(macro.name)
-        self._refresh_macros()
-        self._refresh_bindings()
+        self._bindings_edited()
 
     # ======================================================================
     # General tab
@@ -647,28 +787,28 @@ class SettingsWindow(tk.Toplevel):
         grid = ttk.Frame(df)
         grid.pack(fill="x", pady=(8, 0))
         self.v_trigger = tk.DoubleVar(value=c.trigger_threshold)
-        labeled_scale(grid, "Trigger press threshold", self.v_trigger, 0.1, 0.95, row=0, command=self._general_changed)
+        labeled_scale(grid, "How far to pull the triggers", self.v_trigger, 0.1, 0.95, row=0, command=self._general_changed)
         self.v_haptics = tk.BooleanVar(value=c.haptics)
-        ttk.Checkbutton(grid, text="Rumble when a macro starts / recording stops", variable=self.v_haptics,
+        ttk.Checkbutton(grid, text="Vibrate when switching modes and playing macros", variable=self.v_haptics,
                         command=self._general_changed).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        kf = ttk.LabelFrame(t, text="Key auto-repeat", padding=10)
+        kf = ttk.LabelFrame(t, text="Holding a key down", padding=10)
         kf.pack(fill="x", pady=(10, 0))
         self.v_rdelay = tk.DoubleVar(value=c.repeat_delay_ms)
         self.v_rrate = tk.DoubleVar(value=c.repeat_rate_hz)
-        labeled_scale(kf, "Delay before repeat (ms)", self.v_rdelay, 100, 1000, fmt="{:.0f}", row=0,
+        labeled_scale(kf, "Wait before repeating (ms)", self.v_rdelay, 100, 1000, fmt="{:.0f}", row=0,
                       command=self._general_changed)
-        labeled_scale(kf, "Repeat rate (per second)", self.v_rrate, 2, 60, fmt="{:.0f}", row=1,
+        labeled_scale(kf, "Repeats per second", self.v_rrate, 2, 60, fmt="{:.0f}", row=1,
                       command=self._general_changed)
 
-        of = ttk.LabelFrame(t, text="Overlay & app", padding=10)
+        of = ttk.LabelFrame(t, text="Overlay and app", padding=10)
         of.pack(fill="x", pady=(10, 0))
         self.v_opacity = tk.DoubleVar(value=c.overlay.opacity)
         labeled_scale(of, "Overlay opacity", self.v_opacity, 0.3, 1.0, row=0, command=self._general_changed)
         self.v_poll = tk.DoubleVar(value=c.poll_hz)
-        labeled_scale(of, "Polling rate (Hz)", self.v_poll, 60, 500, fmt="{:.0f}", row=1, command=self._general_changed)
+        labeled_scale(of, "Controller checks per second", self.v_poll, 60, 500, fmt="{:.0f}", row=1, command=self._general_changed)
         self.v_start_enabled = tk.BooleanVar(value=c.start_enabled)
-        ttk.Checkbutton(of, text="Start converting input immediately on launch", variable=self.v_start_enabled,
+        ttk.Checkbutton(of, text="Start working as soon as the app opens", variable=self.v_start_enabled,
                         command=self._general_changed).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         info = ttk.Frame(t)
@@ -765,6 +905,10 @@ class SettingsWindow(tk.Toplevel):
     # ======================================================================
 
     def refresh_status(self, status: EngineStatus) -> None:
+        if status.paddles != self._paddles:
+            self._paddles = status.paddles
+            self._refresh_bindings()
+            self._refresh_keyboard_bindings()
         if status.pressed != self._last_pressed:
             for name in self._last_pressed - status.pressed:
                 if self.tree.exists(name):

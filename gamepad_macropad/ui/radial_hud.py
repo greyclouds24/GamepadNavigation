@@ -1,4 +1,4 @@
-"""Bottom-center dual radial keyboard graphic with live sector highlight."""
+"""Bottom-center dual radial graphic: keyboard letters, numpad and macro wheels."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import tkinter as tk
 from typing import TYPE_CHECKING
 
 from ..config import Binding
+from ..keys import slot_label
 from ..radial import items_for
+from ..win_input import hide_window, make_no_activate, show_no_activate
 from . import theme
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -43,6 +45,7 @@ class RadialHud:
             text="", fill=theme.FG_DIM, font=theme.FONT_SMALL,
         )
         self._place()
+        make_no_activate(self.win.winfo_id())
 
     def _place(self) -> None:
         self.win.update_idletasks()
@@ -53,35 +56,30 @@ class RadialHud:
     def set_visible(self, visible: bool) -> None:
         visible = bool(visible)
         if visible == self._visible:
-            if visible:
-                try:
-                    self.win.lift()
-                except tk.TclError:
-                    pass
             return
         self._visible = visible
         try:
             if visible:
                 self._place()
-                self.win.deiconify()
-                self.win.lift()
+                show_no_activate(self.win.winfo_id())
             else:
-                self.win.withdraw()
+                hide_window(self.win.winfo_id())
         except tk.TclError:
             pass
 
     def refresh(self, status: "EngineStatus") -> None:
         show = (
-            bool(self.app.config.keyboard.show_hud)
-            and status.enabled
-            and status.input_mode == "keyboard"
+            status.enabled
             and status.connected
+            and (bool(status.wheel)
+                 or (status.input_mode == "keyboard" and bool(self.app.config.keyboard.show_hud)))
         )
         self.set_visible(show)
         if not show:
             return
         kb = self.app.config.keyboard
         layout = (
+            kb.numpad_button, kb.macro_wheel_button,
             tuple(kb.left), tuple(kb.left_alt), tuple(kb.right), tuple(kb.right_alt),
             tuple((name, kb.binding(name).describe()) for name in (
                 "A", "B", "X", "Y", "LB", "LT", "RB", "RT", "LS", "RS",
@@ -89,6 +87,9 @@ class RadialHud:
             )),
         )
         key = (
+            status.input_mode,
+            status.wheel,
+            tuple(self._wheel_items(status.wheel).values()) if status.wheel else (),
             status.number_mode,
             status.left_layer,
             status.right_layer,
@@ -120,9 +121,12 @@ class RadialHud:
             layers=kb.layers_for("right"),
         )
         pressed = status.pressed
+        if status.wheel:
+            self._redraw_wheel(status)
+            return
         self._draw_shoulders_and_face(pressed, number_mode=status.number_mode, kb=kb)
-        left_label = "LS · layer" + (" 2" if status.left_layer else "")
-        right_label = "RS · layer" + (" 2" if status.right_layer else "")
+        left_label = "click stick for " + ("first letters" if status.left_layer else "more letters")
+        right_label = "click stick for " + ("first letters" if status.right_layer else "more letters")
         r = theme.px(64)
         self._draw_dial(
             theme.px(250), theme.px(124), r, left_items,
@@ -144,10 +148,34 @@ class RadialHud:
         if status.ctrl_held:
             mods.append("CTRL")
         preview_parts = [g for g in (status.left_radial_glyph, status.right_radial_glyph) if g]
-        preview = " · ".join(preview_parts) if preview_parts else "aim ≥95% · release to type"
+        preview = " · ".join(preview_parts) if preview_parts else "push a stick all the way, then let go to type"
         if mods:
             preview += f"  [{' '.join(mods)}]"
         c.itemconfigure(self._hint, text=preview)
+
+    def _wheel_items(self, wheel: str) -> dict[str, tuple[str, ...]]:
+        cfg = self.app.config
+        return cfg.keyboard.numpad_wheels() if wheel == "numpad" else cfg.macro_wheels()
+
+    def _redraw_wheel(self, status: "EngineStatus") -> None:
+        """Numpad or macro wheels, drawn larger because the button chips are hidden."""
+        if status.wheel == "numpad":
+            verb, name = "type", slot_label
+        else:
+            verb, name = "play", str
+        wheels = self._wheel_items(status.wheel)
+        labels = ("left stick", "right stick")
+        for side, cx, label, index, glyph, stick in (
+            ("left", 190, labels[0], status.left_radial_index, status.left_radial_glyph, (status.lx, status.ly)),
+            ("right", 490, labels[1], status.right_radial_index, status.right_radial_glyph, (status.rx, status.ry)),
+        ):
+            self._draw_dial(
+                theme.px(cx), theme.px(122), theme.px(112), tuple(map(name, wheels[side])),
+                highlight=index if glyph else None,
+                label=label, label_on=False, stick=stick,
+            )
+        aimed = " · ".join(name(g) for g in (status.left_radial_glyph, status.right_radial_glyph) if g)
+        self.canvas.itemconfigure(self._hint, text=aimed or f"push a stick all the way, then let go to {verb}")
 
     def _draw_dial(
         self,
@@ -168,14 +196,17 @@ class RadialHud:
             cx - aim_r, cy - aim_r, cx + aim_r, cy + aim_r,
             outline=theme.BORDER, width=1, dash=(2, 3), tags="dial",
         )
+        # Crowded wheels: smaller text, closer to the rim where there is more room.
+        crowded = n > 12
+        text_r = r * (0.82 if crowded else 0.66)
         for i, glyph in enumerate(items):
             step = 2.0 * math.pi / n
             a0 = i * step - step / 2.0
             a1 = a0 + step
             on = highlight is not None and i == highlight
             mid = i * step
-            tx = cx + math.sin(mid) * (r * 0.62)
-            ty = cy - math.cos(mid) * (r * 0.62)
+            tx = cx + math.sin(mid) * text_r
+            ty = cy - math.cos(mid) * text_r
             if on:
                 points = [cx, cy]
                 steps = 10
@@ -187,9 +218,11 @@ class RadialHud:
                 )
             c.create_text(
                 tx, ty,
-                text=glyph,
+                text=glyph.replace(" ", "\n") if len(glyph) > 7 else glyph,
+                justify="center",
                 fill="#ffffff" if on else theme.FG,
-                font=theme.FONT_BOLD if on else theme.FONT,
+                font=("Segoe UI", 7 if n > 20 else 8, "bold" if on else "normal") if crowded
+                else (theme.FONT_BOLD if on else theme.FONT),
                 tags="dial",
             )
         # Stick tip marker (clamped to the dial).
@@ -225,8 +258,11 @@ class RadialHud:
         self._chip(84, 168, glyph("DPAD_DOWN", "Ctrl"), "down", on="DPAD_DOWN" in pressed, wide=True)
         back = glyph("BACK", "Mode")
         self._chip(84, 224, back, "view", on="BACK" in pressed, wide=True)
-        self._chip(596, 88, glyph("Y"), "Y", on="Y" in pressed, unused=unused("Y"), wide=len(glyph("Y")) > 1)
-        self._chip(552, 128, glyph("X"), "X", on="X" in pressed, unused=unused("X"), wide=len(glyph("X")) > 1)
+        for name, x, y in (("Y", 596, 88), ("X", 552, 128)):
+            hold = {kb.numpad_button: "123", kb.macro_wheel_button: "Macro"}.get(name, "")
+            text = glyph(name, hold or "—")
+            caption = f"hold {name}" if hold and text == hold else name
+            self._chip(x, y, text, caption, on=name in pressed, unused=unused(name) and not hold, wide=len(text) > 1)
         self._chip(640, 128, glyph("B", "⌫"), "B", on="B" in pressed, wide=len(glyph("B", "⌫")) > 1)
         self._chip(596, 168, glyph("A", "Spc"), "A", on="A" in pressed, wide=True)
         menu = glyph("START", "Mic")

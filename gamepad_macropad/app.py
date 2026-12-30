@@ -65,6 +65,7 @@ class App:
         self._events: "queue.Queue[tuple[str, dict]]" = queue.Queue()
         self.root = tk.Tk()
         theme.apply(self.root)
+        theme.set_app_icon(self.root)
         self.engine = Engine(self.config, ui_event=self._enqueue)
         self.engine.set_button_interceptor(self._intercept)
         self.recorder = MacroRecorder()
@@ -153,6 +154,9 @@ class App:
             mode = str(data.get("mode", "wheel"))
             label = "Right stick: arrows" if mode == "arrows" else "Right stick: scroll"
             self.overlay.flash(label, 1.2)
+            self.save_config()
+            if self.settings is not None:
+                self.settings.on_right_stick_mode_changed()
         elif kind == "mic":
             message = str(data.get("message", "")).strip()
             if message:
@@ -221,18 +225,13 @@ class App:
     def replace_macro(self, old_name: str, macro: Macro) -> None:
         if old_name != macro.name:
             self.config.macros.pop(old_name, None)
-            for binding in self.config.bindings.values():
-                if binding.type == "macro" and binding.macro == old_name:
-                    binding.macro = macro.name
+            self.config.rename_macro_refs(old_name, macro.name)
         self.config.macros[macro.name] = macro
         self.config_changed()
 
     def delete_macro(self, name: str) -> None:
         self.config.macros.pop(name, None)
-        for binding in self.config.bindings.values():
-            if binding.type == "macro" and binding.macro == name:
-                binding.type = "none"
-                binding.macro = ""
+        self.config.rename_macro_refs(name, "")
         self.config_changed()
 
     # -- windows -------------------------------------------------------------------------------
@@ -257,11 +256,17 @@ class App:
     def toggle_input_mode(self) -> None:
         self.engine.toggle_input_mode()
 
+    def set_input_mode(self, mode: str) -> None:
+        self.engine.set_input_mode(mode)
+
     def sync_radial_hud(self) -> None:
         try:
             self.radial_hud.refresh(self.engine.status())
         except tk.TclError:
             pass
+
+    def toggle_right_stick_mode(self) -> None:
+        self.engine.toggle_right_stick_mode()
 
     def toggle_number_mode(self) -> None:
         self.engine.toggle_number_mode()
@@ -302,7 +307,7 @@ def main() -> int:
     _set_dpi_aware()
     mutex = _acquire_single_instance()
     if mutex is None:
-        ctypes.windll.user32.MessageBoxW(None, f"{APP_NAME} is already running (look for the overlay).", APP_NAME, 0x40)
+        ctypes.windll.user32.MessageBoxW(None, f"{APP_NAME} is already running (look for it on the taskbar).", APP_NAME, 0x40)
         return 1
     try:
         app = App()

@@ -38,7 +38,7 @@ def test_describe_step_and_summary():
     assert "press Ctrl" in macros.describe_step(m.steps[0])
     assert "@(10,20)" in macros.describe_step(m.steps[4])
     assert "scroll down 2.00" in macros.describe_step(m.steps[6])
-    assert macros.summarize(m) == "8 steps, 2 key presses, 1 clicks, 0.8s"
+    assert macros.summarize(m) == "2 key presses, 1 click, 1 scroll, 1 text, 0.8s"
 
 
 def test_player_runs_delay_only_macro_and_reports_state():

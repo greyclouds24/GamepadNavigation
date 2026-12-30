@@ -12,7 +12,7 @@ a = Analysis(
     ["main.py"],
     pathex=["."],
     binaries=collect_dynamic_libs("pygame") + collect_dynamic_libs("vosk"),
-    datas=[],
+    datas=[("gamepad_macropad/ui/app.ico", "gamepad_macropad/ui"), ("gamepad_macropad/ui/app-icon-LICENSE.txt", "gamepad_macropad/ui")],
     hiddenimports=[
         "pygame._sdl2.controller",
         "tkinter",
@@ -61,5 +61,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    icon="gamepad_macropad/ui/app.ico",
 )

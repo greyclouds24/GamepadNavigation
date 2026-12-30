@@ -19,24 +19,32 @@ import logging
 import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from . import keys, win_input
-from .config import INPUT_MODES, Binding, Config, RIGHT_STICK_MODES
+from .config import INPUT_MODES, RIGHT_STICK_MODES, Binding, Config
 from .dictation import MicDictation
 from .gamepad import GamepadReader, PadState
 from .macros import MacroPlayer
-from .radial import RELEASE_THRESHOLD, SIDES, select_side
+from .radial import AIM_THRESHOLD, RELEASE_THRESHOLD, SIDES, select_side
 
 log = logging.getLogger(__name__)
 
 UiEvent = Callable[[str, dict], None]
 WHEEL_DELTA = 120
 _SMOOTH_SCROLL_INTERVAL = 1.0 / 60.0
-_GAME_EXIT_HOLD_S = 2.0
+_GAME_CLICK_GAP_S = 0.45  # longest pause between clicks of a triple click
 _MIC_ARM_S = 0.40
+# Holding a wheel button (numpad / macros) this long opens it; aiming a stick opens them at once.
+_NUMPAD_HOLD_S = 0.25
+# A stick must come back inside this before it is trusted again after a hold wheel.
+_STICK_CENTERED = 0.25
 _LAYER_SPECIALS = ("toggle_left_layer", "toggle_right_layer")
+# App functions that still work while conversion is paused.
+_PAUSED_SPECIALS = ("toggle_enabled", "toggle_input_mode", "toggle_number_mode", "toggle_right_stick_mode")
+_SEND_ERROR_LOG_INTERVAL_S = 10.0
+_RELEASE_RETRY_S = 0.25
 # Post-deadzone stick fractions for the three-band response curve:
 #   [0, _PRECISION_END)  precision band (scaled by precision_scale + response curve)
 #   [_PRECISION_END, _FULL_SPEED_AT)  steep ramp from the precision ceiling to full speed
@@ -47,6 +55,14 @@ _FULL_SPEED_AT = 0.96
 _RIM_EXPONENT = 2.4
 # Right-stick scroll has no sub-rim slider; this is its precision-band ceiling.
 SCROLL_PRECISION = 0.55
+# Vibration patterns: (strength, milliseconds) pulses, strength 0 = pause between pulses.
+_TICK = "tick"  # light feedback for macros and layer switches
+RUMBLE_PATTERNS: dict[str, tuple[tuple[float, int], ...]] = {
+    _TICK: ((0.35, 70),),
+    "mouse": ((0.9, 220),),
+    "keyboard": ((0.9, 180), (0.0, 140), (0.9, 180)),
+    "game": ((0.9, 2500),),
+}
 _CARDINAL_DIRS = ("up", "right", "down", "left")
 
 
@@ -60,21 +76,18 @@ class EngineStatus:
     enabled: bool = True
     input_mode: str = "mouse"  # mouse | keyboard | game
     number_mode: bool = False
+    wheel: str = ""  # hold wheel on screen: "" | numpad | macros
     right_stick_mode: str = "wheel"  # wheel | arrows (mouse mode)
     dictating: bool = False
     playing_macro: str | None = None
     pressed: frozenset[str] = frozenset()
+    paddles: frozenset[str] = frozenset()  # rear paddles detected on this pad
     left_layer: int = 0
     right_layer: int = 0
     left_radial_index: int = -1
     left_radial_glyph: str = ""
     right_radial_index: int = -1
     right_radial_glyph: str = ""
-    # Legacy single-focus fields (HUD / overlay still read these).
-    radial_opener: str = ""
-    radial_index: int = -1
-    radial_glyph: str = ""
-    shift_held: bool = False
     ctrl_held: bool = False
     lx: float = 0.0
     ly: float = 0.0
@@ -92,6 +105,7 @@ class _Held:
     mouse_button: str = ""
     pressed_at: float = 0.0
     next_repeat: float = 0.0
+    hold_at: float = 0.0  # still only a tap; becomes a hold at this time
 
 
 def _curve_magnitude(norm: float, accel: float, *, precision_scale: float = 1.0) -> float:
@@ -154,6 +168,10 @@ def nearest_cardinal(x: float, y: float) -> str:
     return _CARDINAL_DIRS[sector]
 
 
+def _stick(state: PadState, side: str) -> tuple[float, float]:
+    return (state.lx, state.ly) if side == "left" else (state.rx, state.ry)
+
+
 class Engine:
     def __init__(self, cfg: Config, *, ui_event: UiEvent | None = None) -> None:
         self._cfg = cfg
@@ -174,14 +192,30 @@ class Engine:
         self._acc_v = 0.0
         self._acc_h = 0.0
         self._last_scroll_emit = 0.0
-        self._rumble_request = 0
+        self._rumble_request = ""
+        self._rumble_name = ""                          # pattern being played
+        self._rumble_pulses: list[tuple[float, int]] = []  # pulses still to play
+        self._rumble_next = 0.0
         self._devices_cache: list = []
         self._release_requested = False
         self._rescan_requested = False
         self._number_mode = False
-        self._right_stick_mode = "wheel"
         self._left_layer = 0
         self._right_layer = 0
+        # Presses eaten by the interceptor; ignored until the button is let go.
+        self._swallowed: set[str] = set()
+        # Releases Windows refused (an elevated window had focus); retried until they land.
+        self._unreleased: list[_Held] = []
+        self._next_release_retry = 0.0
+        self._next_send_error_log = 0.0
+        # Hold wheels: Y = numpad, X = macros (one at a time).
+        self._wheel_button = ""
+        self._wheel_kind = ""                 # numpad | macros
+        self._wheel_since = 0.0
+        self._wheel_delay = _NUMPAD_HOLD_S
+        self._wheel_open = False
+        self._wheel_ignore: set[str] = set()  # sticks already tilted when it was pressed
+        self._muted_sticks: set[str] = set()  # sticks still tilted when it closed
         # Per-side aim state: glyph/index while armed, cleared on release-commit.
         self._radial_selection: dict[str, str] = {}
         self._radial_index: dict[str, int] = {}
@@ -193,10 +227,8 @@ class Engine:
         self._mic = MicDictation()
         self._mic_armed = False
         self._pause_since: float | None = None
-        self._game_exit_since: float | None = None
-        self._ignore_start_until_release = False
-        self._chord_held = False
-        self._chord_latched = False
+        self._back_clicks = 0
+        self._last_back_click = 0.0
         self._mode_before_game = "mouse"
 
     # -- public API (any thread) ---------------------------------------------
@@ -234,18 +266,17 @@ class Engine:
         self._stop_mic()
         self._cfg.input_mode = mode
         self._number_mode = False
-        self._right_stick_mode = "wheel"
         self._release_stick_arrow()
         self._left_layer = 0
         self._right_layer = 0
         self._clear_radial_state()
         self._ui_event("input_mode", {"mode": mode})
+        self.rumble(mode)
 
     def toggle_input_mode(self) -> None:
-        """Back, and the overlay button: mouse ↔ keyboard. Game mode is the Back+Menu hold."""
+        """Back, and the overlay button: mouse ↔ keyboard. Game mode is a triple click of Back."""
         if self.input_mode == "game":
-            restore = self._mode_before_game if self._mode_before_game in ("mouse", "keyboard") else "mouse"
-            self.set_input_mode(restore)
+            self.set_input_mode(self._mode_before_game)
         else:
             self.set_input_mode("keyboard" if self.input_mode == "mouse" else "mouse")
 
@@ -257,15 +288,15 @@ class Engine:
 
     @property
     def right_stick_mode(self) -> str:
-        return self._right_stick_mode if self._right_stick_mode in RIGHT_STICK_MODES else "wheel"
+        return self._cfg.right_stick_mode if self._cfg.right_stick_mode in RIGHT_STICK_MODES else "wheel"
 
     def set_right_stick_mode(self, mode: str) -> None:
         mode = "arrows" if mode == "arrows" else "wheel"
-        if mode == self._right_stick_mode:
+        if mode == self._cfg.right_stick_mode:
             return
         self._release_stick_arrow()
         self._acc_v = self._acc_h = 0.0
-        self._right_stick_mode = mode
+        self._cfg.right_stick_mode = mode
         self._ui_event("right_stick_mode", {"mode": mode})
 
     def toggle_right_stick_mode(self) -> None:
@@ -305,8 +336,10 @@ class Engine:
         """Play a macro once (used by the UI's test button)."""
         return self._player.play(macro)
 
-    def rumble(self) -> None:
-        self._rumble_request += 1
+    def rumble(self, pattern: str = _TICK) -> None:
+        """Ask the engine thread to vibrate the pad. Mode patterns win over light ticks."""
+        if pattern != _TICK or not self._rumble_request:
+            self._rumble_request = pattern
 
     def status(self) -> EngineStatus:
         with self._lock:
@@ -367,18 +400,16 @@ class Engine:
                     if self._prev_buttons or self._held:
                         self._release_everything()
                         self._prev_buttons = frozenset()
+                        self._swallowed.clear()
                     self._stop_mic()
-                    self._game_exit_since = None
                     self._pause_since = None
+                    self._back_clicks = 0
                     self._publish(state=None)
                 else:
                     self._tick(cfg, state, now, dt)
                     self._publish(state=state)
 
-                if self._rumble_request:
-                    self._rumble_request = 0
-                    if cfg.haptics:
-                        self._reader.rumble(0.25, 0.25, 70)
+                self._rumble_tick(cfg, connected=state is not None, now=now)
 
                 next_tick += period
                 sleep_for = next_tick - time.perf_counter()
@@ -409,20 +440,18 @@ class Engine:
             enabled=self._enabled,
             input_mode=self.input_mode,
             number_mode=self._number_mode,
+            wheel=self._wheel_kind if self._wheel_open else "",
             right_stick_mode=self.right_stick_mode,
             dictating=self._mic_armed,
             playing_macro=self._player.playing,
             pressed=state.buttons if state else frozenset(),
+            paddles=self._reader.paddles,
             left_layer=self._left_layer,
             right_layer=self._right_layer,
             left_radial_index=self._radial_index.get("left", -1),
             left_radial_glyph=self._radial_selection.get("left", ""),
             right_radial_index=self._radial_index.get("right", -1),
             right_radial_glyph=self._radial_selection.get("right", ""),
-            radial_opener=self._active_side(),
-            radial_index=self._active_index(),
-            radial_glyph=self._active_glyph(),
-            shift_held=self._shift_held,
             ctrl_held=self._ctrl_held,
             lx=state.lx if state else 0.0,
             ly=state.ly if state else 0.0,
@@ -433,6 +462,28 @@ class Engine:
         with self._lock:
             self._status = status
 
+    def _rumble_tick(self, cfg: Config, *, connected: bool, now: float) -> None:
+        """Start a requested vibration pattern and play its pulses when they are due."""
+        request, self._rumble_request = self._rumble_request, ""
+        if not connected or not cfg.haptics:
+            if self._rumble_name and connected:
+                self._reader.rumble(0.0, 0.0, 0)
+            self._rumble_name = ""
+            self._rumble_pulses = []
+            return
+        if request and (request != _TICK or self._rumble_name in ("", _TICK)):
+            self._rumble_name = request
+            self._rumble_pulses = list(RUMBLE_PATTERNS[request])
+            self._rumble_next = now
+        if not self._rumble_name or now < self._rumble_next:
+            return
+        if not self._rumble_pulses:
+            self._rumble_name = ""
+            return
+        strength, duration_ms = self._rumble_pulses.pop(0)
+        self._reader.rumble(strength, strength, duration_ms)
+        self._rumble_next = now + duration_ms / 1000.0
+
     # -- per tick -----------------------------------------------------------------
 
     def _tick(self, cfg: Config, state: PadState, now: float, dt: float) -> None:
@@ -440,58 +491,53 @@ class Engine:
         newly_pressed = state.buttons - self._prev_buttons
         newly_released = self._prev_buttons - state.buttons
         self._prev_buttons = state.buttons
-        mode = self.input_mode
-        keyboard = mode == "keyboard"
-        game = mode == "game"
+        self._swallowed &= state.buttons
+        if self._unreleased and now >= self._next_release_retry:
+            self._retry_releases(now)
         self._drain_mic()
-        self._tick_chords(cfg, state, now)
+        self._tick_menu_button(cfg, state, now)
         mode = self.input_mode
         keyboard = mode == "keyboard"
         game = mode == "game"
 
-        interceptor = self._interceptor
         for name in sorted(newly_pressed):
+            if not game and self._intercepted(name):
+                continue
+            if name == "BACK" and self._game_mode_click(now):
+                continue
             # Menu/Start is hold-to-dictate (short tap still runs its binding).
             if name == "START" and not game:
                 continue
-            if interceptor is not None and not game:
-                try:
-                    if interceptor(name):
-                        continue
-                except Exception:
-                    log.exception("button interceptor failed")
-            binding = cfg.binding(name)
-            if game:
-                # Passthrough. Leaving game mode is the Back+Menu hold, not a tap.
+            if self._enabled and not game and self._wheel_press(cfg, name, state, now):
                 continue
-            if not self._enabled:
-                if binding.type == "special" and binding.special in (
-                    "toggle_enabled", "toggle_input_mode", "toggle_number_mode",
-                    "toggle_right_stick_mode",
-                ):
-                    self._special(binding.special, pressed=True)
-                continue
-            if keyboard:
-                kb_binding = cfg.keyboard.binding(name)
-                if _is_keyboard_action(kb_binding):
-                    self._press(name, kb_binding, now)
-                    continue
-                if binding.type == "special":
-                    self._press(name, binding, now)
-                continue
-            self._press(name, binding, now)
+            self._dispatch_button(cfg, name, now, game=game, keyboard=keyboard)
 
         for name in sorted(newly_released):
+            if name == self._wheel_button:
+                self._wheel_release(cfg, state, now, keyboard=keyboard)
             self._release(name)
 
+        # A press above may just have switched modes.
+        mode = self.input_mode
+        keyboard = mode == "keyboard"
+        game = mode == "game"
         if game or not self._enabled:
             self._clear_radial_state()
+            self._clear_wheel()
             self._release_stick_arrow()
+            return
+
+        state = self._wheel_tick(cfg, state, now)
+        if self._wheel_open:
+            self._release_stick_arrow()
+            if keyboard:
+                self._sync_modifiers()
+            self._repeat(cfg, now)
             return
 
         if keyboard:
             self._release_stick_arrow()
-            self._keyboard_tick(cfg, state, newly_pressed, newly_released, now)
+            self._keyboard_tick(cfg, state, now)
             return
 
         self._repeat(cfg, now)
@@ -503,11 +549,141 @@ class Engine:
             self._release_stick_arrow()
             self._scroll(cfg, state, dt, now)
 
+    def _intercepted(self, name: str) -> bool:
+        """Offer a press to the UI (it stops macro recording). True if it was taken."""
+        if self._interceptor is None:
+            return False
+        try:
+            taken = self._interceptor(name)
+        except Exception:
+            log.exception("button interceptor failed")
+            return False
+        if taken:
+            self._swallowed.add(name)
+            if name == "START":
+                self._pause_since = None
+        return taken
+
+    # -- hold wheels (numpad, macros) ---------------------------------------------------
+
+    def _wheel_press(self, cfg: Config, name: str, state: PadState, now: float) -> bool:
+        """Start holding ``name`` for its wheel. False if it is an ordinary button."""
+        if name == cfg.keyboard.numpad_button:
+            kind = "numpad"
+        elif name == cfg.keyboard.macro_wheel_button:
+            kind = "macros"
+        else:
+            return False
+        if self._wheel_button:
+            return True  # the other wheel is already held
+        self._wheel_button = name
+        self._wheel_kind = kind
+        self._wheel_since = now
+        self._wheel_delay = self._hold_after(cfg, name, _NUMPAD_HOLD_S)
+        self._wheel_open = False
+        # A stick already in use keeps doing its job until it is recentered.
+        self._wheel_ignore = {s for s in SIDES if math.hypot(*_stick(state, s)) >= _STICK_CENTERED}
+        return True
+
+    def _wheel_release(self, cfg: Config, state: PadState, now: float, *, keyboard: bool) -> None:
+        name, was_open = self._wheel_button, self._wheel_open
+        if was_open:
+            for side in SIDES:
+                self._commit_side(side)
+            # Don't let a stick that is still tilted jerk the cursor or type a letter.
+            self._muted_sticks = {s for s in SIDES if math.hypot(*_stick(state, s)) >= _STICK_CENTERED}
+        self._clear_wheel()
+        if not was_open:  # a tap: run the button's normal action
+            self._dispatch_button(cfg, name, now, game=False, keyboard=keyboard)
+
+    def _wheel_tick(self, cfg: Config, state: PadState, now: float) -> PadState:
+        """Drive the held wheel. Returns ``state`` with sticks it has claimed zeroed."""
+        tilt = {s: math.hypot(*_stick(state, s)) for s in SIDES}
+        centered = {s for s in SIDES if tilt[s] < _STICK_CENTERED}
+        self._muted_sticks -= centered
+        self._wheel_ignore -= centered
+        claimed = set(self._muted_sticks)
+        if self._wheel_button:
+            free = [s for s in SIDES if s not in self._wheel_ignore]
+            if not self._wheel_open and (
+                now - self._wheel_since >= self._wheel_delay or any(tilt[s] >= AIM_THRESHOLD for s in free)
+            ):
+                self._wheel_open = True
+                self._clear_radial_state()
+                self._acc_x = self._acc_y = self._acc_v = self._acc_h = 0.0
+            if self._wheel_open:
+                wheels = cfg.keyboard.numpad_wheels() if self._wheel_kind == "numpad" else cfg.macro_wheels()
+                for side in free:
+                    self._tick_side(side, *_stick(state, side), items=wheels[side])
+            claimed.update(free)
+        if "left" in claimed:
+            state = replace(state, lx=0.0, ly=0.0)
+        if "right" in claimed:
+            state = replace(state, rx=0.0, ry=0.0)
+        return state
+
+    def _clear_wheel(self) -> None:
+        self._wheel_button = ""
+        self._wheel_kind = ""
+        self._wheel_open = False
+        self._wheel_ignore = set()
+
     # -- actions --------------------------------------------------------------------
+
+    def _input_failed(self, what: str, exc: Exception) -> None:
+        """Log refused input sparingly: it can fail on every tick while an admin window has focus."""
+        now = time.perf_counter()
+        if now < self._next_send_error_log:
+            return
+        self._next_send_error_log = now + _SEND_ERROR_LOG_INTERVAL_S
+        log.warning("%s failed: %s (Windows blocks input to windows running as administrator)", what, exc)
+
+    def _retry_releases(self, now: float) -> None:
+        self._next_release_retry = now + _RELEASE_RETRY_S
+        pending, self._unreleased = self._unreleased, []
+        for held in pending:
+            self._send_release(held)
+
+    def _send_release(self, held: _Held) -> None:
+        try:
+            if held.vks:
+                win_input.chord_up(held.vks)
+            if held.mouse_button:
+                win_input.mouse_up(held.mouse_button)
+        except OSError as exc:
+            self._unreleased.append(held)
+            self._input_failed("releasing a held button", exc)
+
+    def _dispatch_button(
+        self, cfg: Config, name: str, now: float, *, game: bool, keyboard: bool,
+    ) -> None:
+        binding = cfg.binding(name)
+        if game:
+            return
+        if not self._enabled:
+            if binding.type == "special" and binding.special in _PAUSED_SPECIALS:
+                self._special(binding.special)
+            return
+        if keyboard:
+            kb_binding = cfg.keyboard.binding(name)
+            if _is_keyboard_action(kb_binding):
+                self._press(name, kb_binding, now)
+                return
+            if binding.type == "special":
+                self._press(name, binding, now)
+            return
+        self._press(name, binding, now)
+
+    def _hold_after(self, cfg: Config, name: str, default: float) -> float:
+        """The hold time set for ``name`` in the current mode, or ``default`` when it has none."""
+        source = cfg.keyboard if self.input_mode == "keyboard" else cfg
+        return source.binding(name).hold_after or default
 
     def _press(self, name: str, binding: Binding, now: float) -> None:
         kind = binding.type
         held = _Held(binding=binding, pressed_at=now)
+        if binding.hold_after > 0 and kind in ("key", "mouse", "macro"):
+            held.hold_at = now + binding.hold_after
         try:
             if kind == "key":
                 vks = []
@@ -516,13 +692,18 @@ class Engine:
                         vks.append(keys.resolve_vk(token))
                     except KeyError:
                         log.warning("unknown key token %r in binding %s", token, name)
-                if vks:
+                if vks and held.hold_at:
+                    win_input.tap_chord(vks)
+                elif vks:
                     win_input.chord_down(vks)
                     held.vks = vks
             elif kind == "mouse":
                 button = binding.button if binding.button in win_input.MOUSE_BUTTONS else "left"
-                win_input.mouse_down(button)
-                held.mouse_button = button
+                if held.hold_at:
+                    win_input.click(button)
+                else:
+                    win_input.mouse_down(button)
+                    held.mouse_button = button
             elif kind == "double_click":
                 button = binding.button if binding.button in win_input.MOUSE_BUTTONS else "left"
                 win_input.click(button, 2)
@@ -534,31 +715,43 @@ class Engine:
                 macro = self._cfg.macros.get(binding.macro)
                 if macro is None:
                     log.warning("binding %s refers to missing macro %r", name, binding.macro)
-                elif self._player.play(macro, held=lambda n=name: n in self._pressed_now):
+                elif self._player.play(
+                    macro, held=None if held.hold_at else (lambda n=name: n in self._pressed_now),
+                ):
                     self.rumble()
             elif kind == "special":
-                self._special(binding.special, pressed=True)
-        except OSError:
-            log.exception("action for %s failed", name)
+                self._special(binding.special)
+        except OSError as exc:
+            self._input_failed(f"action for {name}", exc)
         if binding.repeat and (held.vks or held.mouse_button):
             held.next_repeat = now + max(0.05, self._cfg.repeat_delay_ms / 1000.0)
         self._held[name] = held
 
     def _release(self, name: str) -> None:
         held = self._held.pop(name, None)
-        if held is None:
-            return
-        try:
-            if held.vks:
-                win_input.chord_up(held.vks)
-            if held.mouse_button:
-                win_input.mouse_up(held.mouse_button)
-            if held.binding.type == "special":
-                self._special(held.binding.special, pressed=False)
-        except OSError:
-            log.exception("release for %s failed", name)
+        if held is not None:
+            self._send_release(held)
+
+    def _start_holds(self, cfg: Config, now: float) -> None:
+        """Turn taps whose button has now been down long enough into real holds."""
+        for name, held in list(self._held.items()):
+            if not held.hold_at or now < held.hold_at:
+                continue
+            held.hold_at = 0.0
+            binding = held.binding
+            if binding.type == "macro":
+                macro = cfg.macros.get(binding.macro)
+                if macro is not None and macro.loop_while_held:
+                    self._player.play(macro, held=lambda n=name: n in self._pressed_now)
+                continue
+            # Press it again, this time without letting go.
+            self._press(name, replace(binding, hold_after=0.0), now)
+            again = self._held[name]
+            if again.next_repeat:
+                again.next_repeat = now + 1.0 / max(1.0, float(cfg.repeat_rate_hz))
 
     def _repeat(self, cfg: Config, now: float) -> None:
+        self._start_holds(cfg, now)
         interval = 1.0 / max(1.0, float(cfg.repeat_rate_hz))
         for held in self._held.values():
             if not held.next_repeat or now < held.next_repeat:
@@ -570,12 +763,10 @@ class Engine:
                 elif held.mouse_button:
                     win_input.mouse_up(held.mouse_button)
                     win_input.mouse_down(held.mouse_button)
-            except OSError:
-                log.exception("repeat failed")
+            except OSError as exc:
+                self._input_failed("repeat", exc)
 
-    def _special(self, which: str, *, pressed: bool) -> None:
-        if not pressed:
-            return
+    def _special(self, which: str) -> None:
         if which == "toggle_enabled":
             # In keyboard mode the pause control toggles number mode instead.
             if self.input_mode == "keyboard":
@@ -605,15 +796,7 @@ class Engine:
         elif which == "stop_macros":
             self._player.stop()
 
-    def _keyboard_tick(
-        self,
-        cfg: Config,
-        state: PadState,
-        newly_pressed: frozenset[str],
-        newly_released: frozenset[str],
-        now: float,
-    ) -> None:
-        del newly_pressed, newly_released  # stick release is magnitude-based, not button edges
+    def _keyboard_tick(self, cfg: Config, state: PadState, now: float) -> None:
         self._sync_modifiers()
         self._repeat(cfg, now)
 
@@ -621,23 +804,37 @@ class Engine:
         self._tick_side("left", state.lx, state.ly, self._left_layer)
         self._tick_side("right", state.rx, state.ry, self._right_layer)
 
-    def _tick_side(self, side: str, x: float, y: float, layer: int) -> None:
+    def _tick_side(self, side: str, x: float, y: float, layer: int = 0,
+                   *, items: tuple[str, ...] | None = None) -> None:
         mag = math.hypot(x, y)
         sel = select_side(
-            side, x, y, layer=layer, number_mode=self._number_mode,
+            side, x, y, layer=layer, number_mode=self._number_mode, items=items,
             layers=self._cfg.keyboard.layers_for(side),
+            current=self._radial_index.get(side),
+            stickiness=self._cfg.keyboard.wheel_stickiness,
         )
         if sel is not None:
             self._radial_selection[side] = sel.glyph
             self._radial_index[side] = sel.index
             self._radial_armed[side] = True
             return
-        if mag < RELEASE_THRESHOLD and self._radial_armed.get(side):
-            glyph = self._radial_selection.pop(side, "")
-            self._radial_index.pop(side, None)
-            self._radial_armed[side] = False
-            if glyph:
-                self._emit_char(glyph)
+        if mag < RELEASE_THRESHOLD:
+            self._commit_side(side)
+
+    def _commit_side(self, side: str) -> None:
+        """Type the glyph (or play the macro) ``side`` is aimed at, if any."""
+        glyph = self._radial_selection.get(side, "") if self._radial_armed.get(side) else ""
+        self._clear_side(side)
+        if not glyph:
+            return
+        if self._wheel_open and self._wheel_kind == "macros":
+            macro = self._cfg.macros.get(glyph)
+            if macro is not None and self._player.play(macro):
+                self.rumble()
+        elif self._wheel_open:
+            self._emit_slot(glyph)
+        else:
+            self._emit_char(glyph)
 
     def _clear_side(self, side: str) -> None:
         self._radial_selection.pop(side, None)
@@ -649,21 +846,6 @@ class Engine:
         self._radial_index.clear()
         self._radial_armed = {"left": False, "right": False}
 
-    def _active_side(self) -> str:
-        """Prefer the side that currently has an aimed glyph (left first)."""
-        for side in SIDES:
-            if self._radial_armed.get(side) and side in self._radial_selection:
-                return side
-        return ""
-
-    def _active_glyph(self) -> str:
-        side = self._active_side()
-        return self._radial_selection.get(side, "") if side else ""
-
-    def _active_index(self) -> int:
-        side = self._active_side()
-        return self._radial_index.get(side, -1) if side else -1
-
     def _emit_char(self, glyph: str) -> None:
         ch = glyph
         if len(ch) == 1 and ch.isalpha():
@@ -672,35 +854,37 @@ class Engine:
             try:
                 # Ctrl is already held by the controller binding, so the letter alone completes the chord.
                 win_input.tap_key(keys.resolve_vk(ch.lower()))
-            except (KeyError, OSError):
-                log.exception("ctrl+%s failed", ch)
+            except (KeyError, OSError) as exc:
+                self._input_failed(f"ctrl+{ch}", exc)
+            return
+        self._type_text(ch)
+
+    def _emit_slot(self, slot: str) -> None:
+        """Type a number wheel slot: a character exactly as shown, or a key combination."""
+        if len(slot) == 1:
+            if self._ctrl_held and slot.isalpha():
+                self._emit_char(slot)
+            else:
+                self._type_text(slot.upper() if self._shift_held else slot)
             return
         try:
-            win_input.type_text(ch)
-        except OSError:
-            log.exception("typing %r failed", ch)
-
-    def _emit_key(self, token: str) -> None:
-        try:
-            vk = keys.resolve_vk(token)
-            if self._ctrl_held and token not in ("ctrl", "shift"):
-                win_input.tap_chord([keys.VK["ctrl"], vk])
-            else:
-                win_input.tap_key(vk)
-        except (KeyError, OSError):
-            log.exception("key %s failed", token)
+            win_input.tap_chord([keys.resolve_vk(token) for token in slot.split("+")])
+        except (KeyError, OSError) as exc:
+            self._input_failed(f"key {slot}", exc)
 
     def _type_text(self, text: str) -> None:
         try:
             win_input.type_text(text)
-        except OSError:
-            log.exception("typing text failed")
+        except OSError as exc:
+            self._input_failed("typing", exc)
 
     def _release_everything(self) -> None:
         for name in list(self._held):
             self._release(name)
         self._held.clear()
         self._clear_radial_state()
+        self._clear_wheel()
+        self._muted_sticks.clear()
         self._release_stick_arrow()
         self._shift_held = False
         self._ctrl_held = False
@@ -712,54 +896,33 @@ class Engine:
     def _on_macro_state(self, name: str | None) -> None:
         self._ui_event("macro", {"name": name})
 
-    def _tick_chords(self, cfg: Config, state: PadState, now: float) -> None:
-        """Back+Menu held 2s toggles game mode. Menu hold dictates in mouse/keyboard."""
-        back = "BACK" in state.buttons
-        start = "START" in state.buttons
-        if self._chord_latched:
-            if not (back and start):
-                self._chord_latched = False
-                self._game_exit_since = None
-            else:
-                return
-        if back and start:
-            self._chord_held = True
-            self._pause_since = None
-            self._stop_mic()
-            if self._game_exit_since is None:
-                self._game_exit_since = now
-            elif now - self._game_exit_since >= _GAME_EXIT_HOLD_S:
-                self._game_exit_since = None
-                self._chord_latched = True
-                self._ignore_start_until_release = True
-                if self.input_mode == "game":
-                    restore = self._mode_before_game if self._mode_before_game in ("mouse", "keyboard") else "mouse"
-                    self.set_input_mode(restore)
-                else:
-                    self.set_input_mode("game")
-                self.rumble()
-            return
-        if self._chord_held:
-            self._chord_held = False
-            self._game_exit_since = None
-            self._pause_since = None
-            if start:
-                self._ignore_start_until_release = True
-            return
-        self._game_exit_since = None
+    def _game_mode_click(self, now: float) -> bool:
+        """Count quick Back presses; the third enters or leaves game mode. True if this was it.
+
+        The first two still run Back's own action straight away. With the default
+        binding they switch mouse / keyboard and back again, so nothing is lost.
+        """
+        self._back_clicks = self._back_clicks + 1 if now - self._last_back_click <= _GAME_CLICK_GAP_S else 1
+        self._last_back_click = now
+        if self._back_clicks < 3:
+            return False
+        self._back_clicks = 0
+        self.set_input_mode(self._mode_before_game if self.input_mode == "game" else "game")
+        return True
+
+    def _tick_menu_button(self, cfg: Config, state: PadState, now: float) -> None:
+        """Menu: hold dictates, a short tap runs its binding (mouse / keyboard mode)."""
+        start = "START" in state.buttons and "START" not in self._swallowed
         if self.input_mode == "game":
             self._stop_mic()
             self._pause_since = None
             return
-        if self._ignore_start_until_release:
-            self._pause_since = None
-            if not start:
-                self._ignore_start_until_release = False
-            return
         if start:
             if self._pause_since is None:
                 self._pause_since = now
-            elif not self._mic_armed and now - self._pause_since >= _MIC_ARM_S:
+            elif self._enabled and not self._mic_armed and (
+                now - self._pause_since >= self._hold_after(cfg, "START", _MIC_ARM_S)
+            ):
                 self._mic_armed = True
                 self._mic.set_listening(True)
             return
@@ -773,7 +936,7 @@ class Engine:
         shift = False
         ctrl = False
         for held in self._held.values():
-            if held.binding.type != "key":
+            if held.binding.type != "key" or held.hold_at:
                 continue
             tokens = {token.lower() for token in held.binding.keys}
             if tokens & {"shift", "lshift", "rshift"}:
@@ -793,11 +956,8 @@ class Engine:
                 return
         binding = cfg.binding("START")
         if not self._enabled:
-            if binding.type == "special" and binding.special in (
-                "toggle_enabled", "toggle_input_mode", "toggle_number_mode",
-                "toggle_right_stick_mode",
-            ):
-                self._special(binding.special, pressed=True)
+            if binding.type == "special" and binding.special in _PAUSED_SPECIALS:
+                self._special(binding.special)
             return
         if self.input_mode == "keyboard" and binding.type != "special":
             return
@@ -828,7 +988,6 @@ class Engine:
         if mag == 0.0:
             self._acc_x = self._acc_y = 0.0
             return
-        # Sub-99% stick travel stays in the precision band via the response curve.
         speed = p.speed
         if p.invert_y:
             uy = -uy
@@ -841,8 +1000,8 @@ class Engine:
             self._acc_y -= dy
             try:
                 win_input.move_relative(dx, dy)
-            except OSError:
-                log.exception("mouse move failed")
+            except OSError as exc:
+                self._input_failed("mouse move", exc)
 
     def _scroll(self, cfg: Config, state: PadState, dt: float, now: float) -> None:
         s = cfg.scroll
@@ -878,8 +1037,8 @@ class Engine:
                 win_input.wheel(dv)
             if dh:
                 win_input.hwheel(dh)
-        except OSError:
-            log.exception("scroll failed")
+        except OSError as exc:
+            self._input_failed("scroll", exc)
 
     def _right_stick_arrows(self, cfg: Config, state: PadState, now: float) -> None:
         """Map right stick to arrow keys, snapping to the nearest cardinal."""
@@ -897,16 +1056,16 @@ class Engine:
         self._arrow_next_repeat = now + interval
         try:
             win_input.key_down(keys.resolve_vk(direction))
-        except (KeyError, OSError):
-            log.exception("arrow repeat %s failed", direction)
+        except (KeyError, OSError) as exc:
+            self._input_failed(f"arrow {direction}", exc)
 
     def _press_stick_arrow(self, direction: str, now: float) -> None:
         try:
             win_input.key_down(keys.resolve_vk(direction))
             self._arrow_held = direction
             self._arrow_next_repeat = now + max(0.05, self._cfg.repeat_delay_ms / 1000.0)
-        except (KeyError, OSError):
-            log.exception("arrow press %s failed", direction)
+        except (KeyError, OSError) as exc:
+            self._input_failed(f"arrow {direction}", exc)
             self._arrow_held = None
 
     def _release_stick_arrow(self) -> None:
@@ -917,5 +1076,5 @@ class Engine:
         self._arrow_next_repeat = 0.0
         try:
             win_input.key_up(keys.resolve_vk(direction))
-        except (KeyError, OSError):
-            log.exception("arrow release %s failed", direction)
+        except (KeyError, OSError) as exc:
+            self._input_failed(f"releasing arrow {direction}", exc)

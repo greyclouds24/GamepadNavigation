@@ -17,6 +17,8 @@ import time
 import warnings
 from dataclasses import dataclass
 
+from .config import PADDLES
+
 log = logging.getLogger(__name__)
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -29,6 +31,9 @@ os.environ.setdefault("SDL_XINPUT_ENABLED", "1")
 os.environ.setdefault("SDL_JOYSTICK_RAWINPUT", "0")
 
 AXIS_MAX = 32767.0
+
+# SDL_CONTROLLER_BUTTON_PADDLE1..4. pygame-ce accepts the values but does not name them.
+_SDL_PADDLES = {name: 16 + i for i, name in enumerate(PADDLES)}
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,9 @@ class GamepadReader:
         self._added_event = None
         self._devices: list[DeviceInfo] = []
         self._scan_needed = True
+        self._paddles: dict[str, int] = {}     # paddles SDL maps for this pad -> SDL button
+        self._spare_raw: dict[int, str] = {}   # unmapped raw button index -> paddle name
+        self._seen_paddles: set[str] = set()
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -110,6 +118,36 @@ class GamepadReader:
     @property
     def info(self) -> DeviceInfo | None:
         return self._info
+
+    @property
+    def paddles(self) -> frozenset[str]:
+        """Paddles this pad has: mapped by SDL, or an unmapped extra button seen pressed."""
+        return frozenset(self._seen_paddles)
+
+    def _detect_paddles(self) -> None:
+        """Work out which buttons of the open pad are rear paddles.
+
+        SDL names them for pads it knows (Joy-Con SL/SR, Elite, ...). Anything
+        else shows up as raw buttons beyond the standard set; drivers often
+        report more of those than physically exist, so they only count as
+        detected once one has actually been pressed.
+        """
+        self._paddles, self._spare_raw, self._seen_paddles = {}, {}, set()
+        if self._controller is not None:
+            mapping = self._controller.get_mapping()
+            self._paddles = {n: b for n, b in _SDL_PADDLES.items() if n.lower() in mapping}
+            used = {str(v) for v in mapping.values()}
+            spare = [i for i in range(self._joystick.get_numbuttons()) if f"b{i}" not in used]
+        else:
+            spare = list(range(len(self._RAW_BUTTONS), self._joystick.get_numbuttons()))
+        self._seen_paddles.update(self._paddles)
+        self._spare_raw = dict(zip(spare, (n for n in PADDLES if n not in self._paddles)))
+
+    def _read_paddles(self) -> set[str]:
+        pressed = {n for n, b in self._paddles.items() if self._controller.get_button(b)}
+        pressed.update(n for i, n in self._spare_raw.items() if self._joystick.get_button(i))
+        self._seen_paddles |= pressed
+        return pressed
 
     def list_devices(self) -> list[DeviceInfo]:
         """Cached device list (refreshed on hotplug events or :meth:`request_rescan`)."""
@@ -190,8 +228,10 @@ class GamepadReader:
                 self._controller = None
                 self._joystick = pg.joystick.Joystick(device.index)
             self._instance_id = int(self._joystick.get_instance_id())
+            self._detect_paddles()
             self._info = device
-            log.info("gamepad connected: %s (%s, controller=%s)", device.name, device.guid, device.is_controller)
+            log.info("gamepad connected: %s (%s, controller=%s, buttons=%d, paddles=%s)", device.name, device.guid,
+                     device.is_controller, self._joystick.get_numbuttons(), sorted(self._paddles) or "none reported")
         except Exception:
             log.exception("opening gamepad %s failed", device.name)
             self._disconnect()
@@ -210,6 +250,7 @@ class GamepadReader:
         self._instance_id = None
         self._info = None
         self._scan_needed = True
+        self._paddles, self._spare_raw, self._seen_paddles = {}, {}, set()
 
     def reselect(self, preferred_guid: str) -> None:
         """Switch to another device on the next poll."""
@@ -258,7 +299,7 @@ class GamepadReader:
     def _read_controller(self, trigger_threshold: float) -> PadState:
         pg = self._pygame
         c = self._controller
-        pressed = set()
+        pressed = self._read_paddles()
         for name, const in (
             ("A", pg.CONTROLLER_BUTTON_A), ("B", pg.CONTROLLER_BUTTON_B),
             ("X", pg.CONTROLLER_BUTTON_X), ("Y", pg.CONTROLLER_BUTTON_Y),
@@ -288,7 +329,7 @@ class GamepadReader:
 
     def _read_joystick(self, trigger_threshold: float) -> PadState:
         j = self._joystick
-        pressed = set()
+        pressed = self._read_paddles()
         nb = j.get_numbuttons()
         for idx, name in enumerate(self._RAW_BUTTONS):
             if idx < nb and j.get_button(idx):

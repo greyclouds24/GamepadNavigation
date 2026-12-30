@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import keys, win_hooks, win_input
-from .config import Macro
+from .config import MOUSE_BUTTON_LABELS, Macro
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +35,9 @@ def describe_step(step: dict[str, Any]) -> str:
         return prefix + ("press " if kind == "key_down" else "release ") + keys.chord_label([name])
     if kind in ("mouse_down", "mouse_up"):
         where = f" @({step['x']},{step['y']})" if "x" in step else ""
-        return prefix + ("mouse down " if kind == "mouse_down" else "mouse up ") + str(step.get("button", "left")) + where
+        button = str(step.get("button", "left"))
+        return (prefix + ("mouse down " if kind == "mouse_down" else "mouse up ")
+                + MOUSE_BUTTON_LABELS.get(button, button) + where)
     if kind == "wheel":
         d = int(step.get("delta", 0))
         return prefix + f"scroll {'up' if d > 0 else 'down'} {abs(d) / 120:.2f}"
@@ -52,9 +54,22 @@ def describe_step(step: dict[str, Any]) -> str:
 
 
 def summarize(macro: Macro) -> str:
-    n_keys = sum(1 for s in macro.steps if s.get("k") == "key_down")
-    n_clicks = sum(1 for s in macro.steps if s.get("k") == "mouse_down")
-    return f"{len(macro.steps)} steps, {n_keys} key presses, {n_clicks} clicks, {macro.duration:.1f}s"
+    """What a macro does at a glance, leaving out anything it has none of."""
+    parts = []
+    for one, many, kinds in (
+        ("key press", "key presses", ("key_down",)),
+        ("click", "clicks", ("mouse_down",)),
+        ("scroll", "scrolls", ("wheel", "hwheel")),
+        ("text", "texts", ("text",)),
+    ):
+        n = sum(1 for s in macro.steps if s.get("k") in kinds)
+        if n:
+            parts.append(f"{n} {one if n == 1 else many}")
+    if not parts:
+        parts.append(f"{len(macro.steps)} steps" if macro.steps else "Empty")
+    if macro.duration >= 0.1:
+        parts.append(f"{macro.duration:.1f}s")
+    return ", ".join(parts)
 
 
 # --- recorder ----------------------------------------------------------------

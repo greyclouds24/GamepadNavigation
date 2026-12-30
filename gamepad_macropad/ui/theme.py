@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 
 BG = "#17181d"
@@ -44,6 +45,14 @@ def px(value: float) -> int:
     return int(round(value * _scale))
 
 
+def set_app_icon(root: tk.Tk) -> None:
+    """Use the app icon for every window and its taskbar button."""
+    try:
+        root.iconbitmap(default=str(Path(__file__).with_name("app.ico")))
+    except tk.TclError:
+        pass
+
+
 def apply(root: tk.Misc) -> None:
     """Configure ttk styles once per interpreter."""
     global _styled
@@ -73,8 +82,8 @@ def apply(root: tk.Misc) -> None:
     style.map("Danger.TButton", background=[("active", ERR)])
     for widget in ("TCheckbutton", "TRadiobutton"):
         style.configure(widget, background=BG_PANEL, foreground=FG, focuscolor=BG_PANEL,
-                        indicatorbackground=BG_RAISED, indicatorforeground="#ffffff", indicatormargin=(0, 0, 6, 0),
-                        padding=(2, 3))
+                        indicatorbackground=BG_RAISED, indicatorforeground="#ffffff", indicatormargin=(0, 0, px(8), 0),
+                        indicatorsize=px(14), padding=(2, 4))
         style.map(widget, background=[("active", BG_PANEL)],
                   indicatorbackground=[("selected", ACCENT), ("active", BG_HOVER), ("!selected", BG_RAISED)],
                   indicatorforeground=[("selected", "#ffffff")])
@@ -86,18 +95,24 @@ def apply(root: tk.Misc) -> None:
     style.configure("TSpinbox", fieldbackground=BG_RAISED, foreground=FG, background=BG_RAISED,
                     arrowcolor=FG, bordercolor=BORDER)
     style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(4, 4, 4, 0))
-    style.configure("TNotebook.Tab", background=BG_RAISED, foreground=FG_DIM, padding=(14, 7), borderwidth=0)
-    style.map("TNotebook.Tab", background=[("selected", BG_PANEL)], foreground=[("selected", FG)])
-    style.configure("Horizontal.TScale", background=BG_PANEL, troughcolor=BG_RAISED, sliderlength=18)
+    style.configure("TNotebook.Tab", background=BG_RAISED, foreground=FG_DIM, padding=(14, 7), borderwidth=0,
+                    bordercolor=BG, lightcolor=BG_RAISED, darkcolor=BG_RAISED)
+    style.map("TNotebook.Tab", background=[("selected", BG_PANEL)], padding=[("selected", (14, 7))],
+              lightcolor=[("selected", ACCENT)], foreground=[("selected", FG)])
+    style.configure("Horizontal.TScale", background=ACCENT_DARK, troughcolor=BG, sliderlength=px(16),
+                    bordercolor=BORDER, lightcolor=ACCENT_DARK, darkcolor=ACCENT_DARK, gripcount=0)
+    style.map("Horizontal.TScale", background=[("active", ACCENT)])
     style.configure("Treeview", background=BG_RAISED, fieldbackground=BG_RAISED, foreground=FG,
-                    rowheight=px(26), borderwidth=0)
+                    rowheight=px(28), borderwidth=0)
     style.configure("Treeview.Heading", background=BG_PANEL, foreground=FG_DIM, borderwidth=0,
                     font=FONT_SMALL)
     style.map("Treeview", background=[("selected", ACCENT_DARK)], foreground=[("selected", "#ffffff")])
     style.configure("TLabelframe", background=BG_PANEL, bordercolor=BORDER)
-    style.configure("TLabelframe.Label", background=BG_PANEL, foreground=FG_DIM, font=FONT_SMALL)
+    style.configure("TLabelframe.Label", background=BG_PANEL, foreground=ACCENT, font=FONT_BOLD)
     style.configure("TSeparator", background=BORDER)
     style.configure("TScrollbar", background=BG_RAISED, troughcolor=BG, arrowcolor=FG_DIM, borderwidth=0)
+    style.map("TScrollbar", background=[("disabled", BG_PANEL), ("active", BG_HOVER)],
+              arrowcolor=[("disabled", BORDER)])
     root.option_add("*TCombobox*Listbox.background", BG_RAISED)
     root.option_add("*TCombobox*Listbox.foreground", FG)
     root.option_add("*TCombobox*Listbox.selectBackground", ACCENT_DARK)
@@ -107,7 +122,15 @@ def apply(root: tk.Misc) -> None:
 def flat_button(parent: tk.Misc, text: str, command, *, fg: str = FG, font=FONT_BOLD, padx: int = 6) -> tk.Label:
     """A borderless clickable label used on the frameless overlay."""
     lbl = tk.Label(parent, text=text, bg=parent["bg"], fg=fg, font=font, padx=padx, pady=1, cursor="hand2")
+    lbl.rest_bg = lbl["bg"]
     lbl.bind("<Enter>", lambda e: lbl.configure(bg=BG_HOVER))
-    lbl.bind("<Leave>", lambda e: lbl.configure(bg=parent["bg"]))
+    lbl.bind("<Leave>", lambda e: lbl.configure(bg=lbl.rest_bg))
     lbl.bind("<Button-1>", lambda e: command())
     return lbl
+
+
+def paint_button(lbl: tk.Label, *, bg: str, fg: str) -> None:
+    """Recolour a flat button without fighting its hover colour."""
+    if (lbl.rest_bg, str(lbl["fg"])) != (bg, fg):
+        lbl.rest_bg = bg
+        lbl.configure(bg=bg, fg=fg)
