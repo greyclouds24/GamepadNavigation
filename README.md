@@ -51,6 +51,13 @@ again to leave (back to whichever of mouse or keyboard you came from). In game m
 the app injects nothing, so the pad is a normal controller. A single click of Back
 switches mouse ↔ keyboard.
 
+**Hiding the controller:** with [HidHide](https://github.com/nefarius/HidHide) installed,
+other programs cannot open the controller in mouse and keyboard mode, only in game mode or
+while the macropad is paused or closed. A program that already had the controller open keeps
+it until that program restarts, or the controller is turned off and on while the macropad
+is in mouse or keyboard mode. Turn it off in **Settings -> General**.
+Replug the controller once after installing HidHide.
+
 **Mic:** in mouse or keyboard mode, hold **Menu** (the small button on the right)
 to dictate through the default microphone. Speech is typed as you talk. A short
 tap of Menu still opens settings. The recognizer is [Vosk](https://alphacephei.com/vosk/)
@@ -70,7 +77,7 @@ shoulders/triggers (LB=A, LT=E, RB=I, RT=O); A=space, B=backspace, D-pad ↑=`.`
 **Vibration** tells you which mode you are in: one buzz for mouse, two for
 keyboard, one long 2.5 second buzz for game. Turn it off in **Settings -> General**.
 
-Change any of these in **Settings -> Mouse mode** and **Settings -> Keyboard mode**.
+Change any of these in **Settings -> Buttons** and **Settings -> Keyboard**.
 
 ## Run from source
 
@@ -113,7 +120,7 @@ stop converting input.
    at the same screen spots.
 3. Press **any controller button** or the **Stop** button to finish. Review the
    steps (delete some, add waits or typed text), set playback speed, and save.
-4. Bind the macro to a button in **Settings -> Mouse mode** or **Keyboard mode**.
+4. Bind the macro to a button in **Settings -> Buttons** or **Keyboard**.
 
 Macros always release any keys they pressed when they finish or are stopped.
 A playing macro is never re-recorded, and recording ignores clicks on the

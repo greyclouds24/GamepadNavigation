@@ -125,8 +125,8 @@ class RadialHud:
             self._redraw_wheel(status)
             return
         self._draw_shoulders_and_face(pressed, number_mode=status.number_mode, kb=kb)
-        left_label = "click stick for " + ("first letters" if status.left_layer else "more letters")
-        right_label = "click stick for " + ("first letters" if status.right_layer else "more letters")
+        left_label = "LS · layer" + (" 2" if status.left_layer else "")
+        right_label = "RS · layer" + (" 2" if status.right_layer else "")
         r = theme.px(64)
         self._draw_dial(
             theme.px(250), theme.px(124), r, left_items,
@@ -148,7 +148,7 @@ class RadialHud:
         if status.ctrl_held:
             mods.append("CTRL")
         preview_parts = [g for g in (status.left_radial_glyph, status.right_radial_glyph) if g]
-        preview = " · ".join(preview_parts) if preview_parts else "push a stick all the way, then let go to type"
+        preview = " · ".join(preview_parts) if preview_parts else "aim ≥95% · release to type"
         if mods:
             preview += f"  [{' '.join(mods)}]"
         c.itemconfigure(self._hint, text=preview)
@@ -175,7 +175,7 @@ class RadialHud:
                 label=label, label_on=False, stick=stick,
             )
         aimed = " · ".join(name(g) for g in (status.left_radial_glyph, status.right_radial_glyph) if g)
-        self.canvas.itemconfigure(self._hint, text=aimed or f"push a stick all the way, then let go to {verb}")
+        self.canvas.itemconfigure(self._hint, text=aimed or f"aim ≥95% · release to {verb}")
 
     def _draw_dial(
         self,

@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
+from .. import hidhide
 from .. import __version__
 from ..config import (
     BUTTON_LABELS,
@@ -78,9 +79,9 @@ class SettingsWindow(tk.Toplevel):
         self.tab_wheels = ttk.Frame(self.nb, padding=12)
         self.tab_macros = ttk.Frame(self.nb, padding=12)
         self.tab_general = ttk.Frame(self.nb, padding=12)
-        self.nb.add(self.tab_buttons, text="Mouse mode")
+        self.nb.add(self.tab_buttons, text="Buttons")
         self.nb.add(self.tab_sticks, text="Sticks")
-        self.nb.add(self.tab_keyboard, text="Keyboard mode")
+        self.nb.add(self.tab_keyboard, text="Keyboard")
         self.nb.add(self.tab_wheels, text="Wheels")
         self.nb.add(self.tab_macros, text="Macros")
         self.nb.add(self.tab_general, text="General")
@@ -129,7 +130,7 @@ class SettingsWindow(tk.Toplevel):
 
     def _build_buttons(self) -> None:
         t = self.tab_buttons
-        ttk.Label(t, text="What each button does in mouse mode", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(t, text="Button bindings", style="Title.TLabel").pack(anchor="w")
         ttk.Label(t, text="Double-click a row to change it or its hold time. Press a button on the controller to see its row light up. "
                           "Back paddles show up here once the controller reports them.",
                   style="Dim.TLabel", wraplength=theme.px(700), justify="left").pack(anchor="w", pady=(0, 8))
@@ -137,7 +138,7 @@ class SettingsWindow(tk.Toplevel):
         frame.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(frame, columns=("button", "action"), show="headings", selectmode="browse")
         self.tree.heading("button", text="Controller button", anchor="w")
-        self.tree.heading("action", text="What it does", anchor="w")
+        self.tree.heading("action", text="Action", anchor="w")
         self.tree.column("button", width=230, anchor="w")
         self.tree.column("action", width=420, anchor="w")
         self.tree.tag_configure("pressed", background="#2b4a5c")
@@ -250,22 +251,22 @@ class SettingsWindow(tk.Toplevel):
         viz = ttk.Frame(top)
         viz.pack(side="right", padx=(16, 0))
 
-        pf = ttk.LabelFrame(left, text="Left stick: mouse cursor", padding=10)
+        pf = ttk.LabelFrame(left, text="Left stick - cursor", padding=10)
         pf.pack(fill="x")
         self.v_speed = tk.DoubleVar(value=p.speed)
         self.v_accel = tk.DoubleVar(value=p.acceleration)
         self.v_dz = tk.DoubleVar(value=p.deadzone)
         self.v_prec = tk.DoubleVar(value=p.precision_scale)
         self.v_inv_y = tk.BooleanVar(value=p.invert_y)
-        labeled_scale(pf, "Top speed", self.v_speed, 200, 5000, fmt="{:.0f}", row=0, command=self._sticks_changed)
-        labeled_scale(pf, "Slow start", self.v_accel, 1.0, 20.0, row=1, command=self._sticks_changed)
-        labeled_scale(pf, "Ignore small movements", self.v_dz, 0.0, 0.5, row=2, command=self._sticks_changed)
-        labeled_scale(pf, "Speed before the edge", self.v_prec, 0.05, 1.0, row=3,
+        labeled_scale(pf, "Speed (px/s)", self.v_speed, 200, 5000, fmt="{:.0f}", row=0, command=self._sticks_changed)
+        labeled_scale(pf, "Response curve", self.v_accel, 1.0, 20.0, row=1, command=self._sticks_changed)
+        labeled_scale(pf, "Dead zone", self.v_dz, 0.0, 0.5, row=2, command=self._sticks_changed)
+        labeled_scale(pf, "Sub-rim speed (precision band)", self.v_prec, 0.05, 1.0, row=3,
                       command=self._sticks_changed)
-        ttk.Checkbutton(pf, text="Flip up / down", variable=self.v_inv_y, command=self._sticks_changed).grid(
+        ttk.Checkbutton(pf, text="Invert vertical", variable=self.v_inv_y, command=self._sticks_changed).grid(
             row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        sf = ttk.LabelFrame(left, text="Right stick: scrolling", padding=10)
+        sf = ttk.LabelFrame(left, text="Right stick - scroll wheel", padding=10)
         sf.pack(fill="x", pady=(10, 0))
         self.v_sspeed = tk.DoubleVar(value=s.speed)
         self.v_hspeed = tk.DoubleVar(value=s.horizontal_speed)
@@ -275,23 +276,23 @@ class SettingsWindow(tk.Toplevel):
         self.v_horiz = tk.BooleanVar(value=s.horizontal_enabled)
         self.v_inv_v = tk.BooleanVar(value=s.invert_vertical)
         self.v_inv_h = tk.BooleanVar(value=s.invert_horizontal)
-        labeled_scale(sf, "Up / down speed", self.v_sspeed, 1, 60, fmt="{:.0f}", row=0,
+        labeled_scale(sf, "Vertical speed (notches/s)", self.v_sspeed, 1, 60, fmt="{:.0f}", row=0,
                       command=self._sticks_changed)
-        labeled_scale(sf, "Left / right speed", self.v_hspeed, 1, 60, fmt="{:.0f}", row=1, command=self._sticks_changed)
-        labeled_scale(sf, "Ignore small movements", self.v_sdz, 0.0, 0.6, row=2, command=self._sticks_changed)
-        labeled_scale(sf, "Slow start", self.v_saccel, 1.0, 20.0, row=3, command=self._sticks_changed)
+        labeled_scale(sf, "Horizontal speed", self.v_hspeed, 1, 60, fmt="{:.0f}", row=1, command=self._sticks_changed)
+        labeled_scale(sf, "Dead zone", self.v_sdz, 0.0, 0.6, row=2, command=self._sticks_changed)
+        labeled_scale(sf, "Response curve", self.v_saccel, 1.0, 20.0, row=3, command=self._sticks_changed)
         checks = ttk.Frame(sf)
         checks.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Checkbutton(checks, text="Smooth scrolling", variable=self.v_smooth, command=self._sticks_changed).grid(
             row=0, column=0, sticky="w", padx=(0, 12))
-        ttk.Checkbutton(checks, text="Scroll left / right too", variable=self.v_horiz,
+        ttk.Checkbutton(checks, text="Horizontal scroll (left/right)", variable=self.v_horiz,
                         command=self._sticks_changed).grid(row=0, column=1, sticky="w")
         self.v_arrows = tk.BooleanVar(value=self.app.engine.right_stick_mode == "arrows")
         ttk.Checkbutton(checks, text="Send arrow keys instead of scrolling", variable=self.v_arrows,
                         command=self._arrows_changed).grid(row=2, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(checks, text="Flip up / down", variable=self.v_inv_v, command=self._sticks_changed).grid(
+        ttk.Checkbutton(checks, text="Invert vertical", variable=self.v_inv_v, command=self._sticks_changed).grid(
             row=1, column=0, sticky="w", padx=(0, 12))
-        ttk.Checkbutton(checks, text="Flip left / right", variable=self.v_inv_h, command=self._sticks_changed).grid(
+        ttk.Checkbutton(checks, text="Invert horizontal", variable=self.v_inv_h, command=self._sticks_changed).grid(
             row=1, column=1, sticky="w")
 
         ttk.Label(viz, text="Live", style="Dim.TLabel").pack()
@@ -405,7 +406,7 @@ class SettingsWindow(tk.Toplevel):
         opts.pack(fill="x", pady=(0, 8))
         self.v_hud = tk.BooleanVar(value=self.cfg.keyboard.show_hud)
         ttk.Checkbutton(
-            opts, text="Show the letter wheels on screen in keyboard mode",
+            opts, text="Show radial graphic (bottom center) while in keyboard mode",
             variable=self.v_hud, command=self._keyboard_opts_changed,
         ).pack(anchor="w")
         holds = ttk.Frame(opts)
@@ -453,14 +454,14 @@ class SettingsWindow(tk.Toplevel):
         pages.bind("<<NotebookTabChanged>>", lambda _e: self.number_wheels.cancel_pick())
         self.wheel_pages = pages
 
-        wheels = ttk.LabelFrame(letters, text="Letters (clockwise, starting at the top)", padding=10)
+        wheels = ttk.LabelFrame(letters, text="Letter wheels (clockwise from stick-up)", padding=10)
         wheels.pack(fill="x", pady=(0, 8))
         self._wheel_entries: dict[str, list[tk.Entry]] = {}
         rows = (
-            ("left", "Left stick"),
-            ("left_alt", "Left, after click"),
-            ("right", "Right stick"),
-            ("right_alt", "Right, after click"),
+            ("left", "Left default"),
+            ("left_alt", "Left alt (LS click)"),
+            ("right", "Right default"),
+            ("right_alt", "Right alt (RS click)"),
         )
         for r, (key, label) in enumerate(rows):
             ttk.Label(wheels, text=label, width=20).grid(row=r, column=0, sticky="w", pady=3)
@@ -484,13 +485,13 @@ class SettingsWindow(tk.Toplevel):
         btns = ttk.Frame(wheels)
         btns.grid(row=len(rows) + 1, column=0, columnspan=SECTORS + 1, sticky="ew", pady=(10, 0))
         self.btn_save_wheels = ttk.Button(
-            btns, text="Save letters", style="Accent.TButton", command=self._save_wheel_layout,
+            btns, text="Save letter layout", style="Accent.TButton", command=self._save_wheel_layout,
         )
         self.btn_save_wheels.pack(side="left")
         ttk.Button(btns, text="Reset to defaults", command=self._reset_wheel_layout).pack(side="left", padx=(8, 0))
-        ttk.Button(btns, text="Undo changes", command=self._load_wheel_entries).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Revert unsaved", command=self._load_wheel_entries).pack(side="left", padx=(8, 0))
 
-        nums = ttk.LabelFrame(letters, text="Number mode on the letter wheels (cannot be changed)", padding=10)
+        nums = ttk.LabelFrame(letters, text="Number mode (fixed)", padding=10)
         nums.pack(fill="x", pady=(0, 8))
         ttk.Label(
             nums,
@@ -502,7 +503,7 @@ class SettingsWindow(tk.Toplevel):
 
     def _build_keyboard(self) -> None:
         t = self.tab_keyboard
-        ttk.Label(t, text="What each button does in keyboard mode", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(t, text="Button actions in keyboard mode", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             t,
             text="Double-click a row to change it or its hold time. The sticks type letters; see the Wheels tab. "
@@ -514,7 +515,7 @@ class SettingsWindow(tk.Toplevel):
         frame.pack(fill="both", expand=True)
         self.kb_tree = ttk.Treeview(frame, columns=("button", "action"), show="headings", selectmode="browse")
         self.kb_tree.heading("button", text="Controller button", anchor="w")
-        self.kb_tree.heading("action", text="What it does", anchor="w")
+        self.kb_tree.heading("action", text="Keyboard-mode action", anchor="w")
         self.kb_tree.column("button", width=200, anchor="w")
         self.kb_tree.column("action", width=420, anchor="w")
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.kb_tree.yview)
@@ -692,15 +693,15 @@ class SettingsWindow(tk.Toplevel):
     def _build_macros(self) -> None:
         t = self.tab_macros
         ttk.Label(t, text="Macros", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(t, text="Shortcuts and recordings you can put on a button from the Mouse mode or Keyboard mode tab. "
+        ttk.Label(t, text="Shortcuts and recordings you can put on a button from the Buttons or Keyboard tab. "
                           "Choose which ones are on the macro wheel in the Wheels tab.",
                   style="Dim.TLabel", wraplength=theme.px(700), justify="left").pack(anchor="w", pady=(0, 8))
         frame = ttk.Frame(t)
         frame.pack(fill="both", expand=True)
         self.macro_tree = ttk.Treeview(frame, columns=("name", "summary", "used"), show="headings", selectmode="browse")
         self.macro_tree.heading("name", text="Name", anchor="w")
-        self.macro_tree.heading("summary", text="What it does", anchor="w")
-        self.macro_tree.heading("used", text="Used by", anchor="w")
+        self.macro_tree.heading("summary", text="Contents", anchor="w")
+        self.macro_tree.heading("used", text="Bound to", anchor="w")
         self.macro_tree.column("name", width=180)
         self.macro_tree.column("summary", width=320)
         self.macro_tree.column("used", width=120)
@@ -787,28 +788,35 @@ class SettingsWindow(tk.Toplevel):
         grid = ttk.Frame(df)
         grid.pack(fill="x", pady=(8, 0))
         self.v_trigger = tk.DoubleVar(value=c.trigger_threshold)
-        labeled_scale(grid, "How far to pull the triggers", self.v_trigger, 0.1, 0.95, row=0, command=self._general_changed)
+        labeled_scale(grid, "Trigger press threshold", self.v_trigger, 0.1, 0.95, row=0, command=self._general_changed)
         self.v_haptics = tk.BooleanVar(value=c.haptics)
-        ttk.Checkbutton(grid, text="Vibrate when switching modes and playing macros", variable=self.v_haptics,
+        ttk.Checkbutton(grid, text="Rumble when modes switch / a macro starts / recording stops", variable=self.v_haptics,
                         command=self._general_changed).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.v_hide = tk.BooleanVar(value=c.hide_controller)
+        found = hidhide.available()
+        ttk.Checkbutton(grid, text="Hide the controller from other programs, except in game mode" if found
+                        else "Hide the controller from other programs (needs HidHide installed)",
+                        variable=self.v_hide, command=self._general_changed,
+                        state="normal" if found else "disabled").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        kf = ttk.LabelFrame(t, text="Holding a key down", padding=10)
+        kf = ttk.LabelFrame(t, text="Key auto-repeat", padding=10)
         kf.pack(fill="x", pady=(10, 0))
         self.v_rdelay = tk.DoubleVar(value=c.repeat_delay_ms)
         self.v_rrate = tk.DoubleVar(value=c.repeat_rate_hz)
-        labeled_scale(kf, "Wait before repeating (ms)", self.v_rdelay, 100, 1000, fmt="{:.0f}", row=0,
+        labeled_scale(kf, "Delay before repeat (ms)", self.v_rdelay, 100, 1000, fmt="{:.0f}", row=0,
                       command=self._general_changed)
-        labeled_scale(kf, "Repeats per second", self.v_rrate, 2, 60, fmt="{:.0f}", row=1,
+        labeled_scale(kf, "Repeat rate (per second)", self.v_rrate, 2, 60, fmt="{:.0f}", row=1,
                       command=self._general_changed)
 
-        of = ttk.LabelFrame(t, text="Overlay and app", padding=10)
+        of = ttk.LabelFrame(t, text="Overlay & app", padding=10)
         of.pack(fill="x", pady=(10, 0))
         self.v_opacity = tk.DoubleVar(value=c.overlay.opacity)
         labeled_scale(of, "Overlay opacity", self.v_opacity, 0.3, 1.0, row=0, command=self._general_changed)
         self.v_poll = tk.DoubleVar(value=c.poll_hz)
-        labeled_scale(of, "Controller checks per second", self.v_poll, 60, 500, fmt="{:.0f}", row=1, command=self._general_changed)
+        labeled_scale(of, "Polling rate (Hz)", self.v_poll, 60, 500, fmt="{:.0f}", row=1, command=self._general_changed)
         self.v_start_enabled = tk.BooleanVar(value=c.start_enabled)
-        ttk.Checkbutton(of, text="Start working as soon as the app opens", variable=self.v_start_enabled,
+        ttk.Checkbutton(of, text="Start converting input immediately on launch", variable=self.v_start_enabled,
                         command=self._general_changed).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         info = ttk.Frame(t)
@@ -858,6 +866,7 @@ class SettingsWindow(tk.Toplevel):
         try:
             self.v_trigger.set(c.trigger_threshold)
             self.v_haptics.set(c.haptics)
+            self.v_hide.set(c.hide_controller)
             self.v_rdelay.set(c.repeat_delay_ms)
             self.v_rrate.set(c.repeat_rate_hz)
             self.v_opacity.set(c.overlay.opacity)
@@ -872,6 +881,7 @@ class SettingsWindow(tk.Toplevel):
         c = self.cfg
         c.trigger_threshold = float(self.v_trigger.get())
         c.haptics = bool(self.v_haptics.get())
+        c.hide_controller = bool(self.v_hide.get())
         c.repeat_delay_ms = int(self.v_rdelay.get())
         c.repeat_rate_hz = float(self.v_rrate.get())
         c.poll_hz = int(self.v_poll.get())

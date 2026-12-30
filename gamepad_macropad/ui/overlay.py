@@ -89,10 +89,10 @@ class Overlay:
         self.menu.add_command(label="Settings...", command=self.app.open_settings)
         self.menu.add_command(label="Switch mouse / keyboard", command=self.app.toggle_input_mode)
         self.menu.add_command(label="Right stick: scroll / arrow keys", command=self.app.toggle_right_stick_mode)
-        self.menu.add_command(label="Letters / numbers (keyboard mode)", command=self.app.toggle_number_mode)
+        self.menu.add_command(label="Number mode (keyboard)", command=self.app.toggle_number_mode)
         self.menu.add_command(label="Pause / resume", command=self.app.toggle_enabled)
         self.menu.add_command(label="Minimize", command=self.minimize)
-        self.menu.add_command(label="Shrink / expand", command=self.toggle_compact)
+        self.menu.add_command(label="Compact / expand", command=self.toggle_compact)
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self.app.quit)
         for w in (self.frame, top, self.title, self.controls, self.bottom, self.info, self.dot):
@@ -213,7 +213,7 @@ class Overlay:
                 stick = "sends arrow keys" if status.right_stick_mode == "arrows" else "scrolls"
                 info = f"Right stick {stick}. Hold Menu to dictate. Back 3 times: game."
             if not status.is_controller:
-                info += " (unrecognized controller)"
+                info += " · generic mapping"
         if self._flash_text and time.monotonic() < self._flash_until:
             info = self._flash_text
         elif self._flash_text:

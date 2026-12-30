@@ -42,7 +42,7 @@ BUTTON_LABELS: dict[str, str] = {
     "A": "A", "B": "B", "X": "X", "Y": "Y",
     "LB": "LB (left bumper)", "RB": "RB (right bumper)",
     "LT": "LT (left trigger)", "RT": "RT (right trigger)",
-    "LS": "Left stick click (LS / L3)", "RS": "Right stick click (RS / R3)",
+    "LS": "LS (left stick click)", "RS": "RS (right stick click)",
     "BACK": "Back / View / Select", "START": "Start / Menu",
     "GUIDE": "Guide / Home",
     "DPAD_UP": "D-pad Up", "DPAD_DOWN": "D-pad Down",
@@ -81,15 +81,15 @@ SPECIALS = (
     "open_settings", "stop_macros", "toggle_overlay",
 )
 SPECIAL_LABELS = {
-    "toggle_enabled": "Pause / resume the macropad",
+    "toggle_enabled": "Pause / resume conversion",
     "toggle_input_mode": "Switch mouse / keyboard",
-    "toggle_number_mode": "Letters / numbers (keyboard mode)",
+    "toggle_number_mode": "Toggle number mode (keyboard)",
     "toggle_right_stick_mode": "Switch right stick scroll / arrows",
-    "toggle_left_layer": "Switch left stick letters",
-    "toggle_right_layer": "Switch right stick letters",
+    "toggle_left_layer": "Switch left wheel layer",
+    "toggle_right_layer": "Switch right wheel layer",
     "open_settings": "Open settings window",
     "stop_macros": "Stop any playing macro",
-    "toggle_overlay": "Shrink / expand overlay",
+    "toggle_overlay": "Collapse / expand overlay",
 }
 
 RIGHT_STICK_MODES = ("wheel", "arrows")
@@ -158,8 +158,7 @@ class Binding:
         if self.type == "mouse":
             return mouse_button_label(self.button)
         if self.type == "double_click":
-            which = "" if self.button == "left" else f" ({MOUSE_BUTTON_LABELS.get(self.button, self.button)})"
-            return "Double-click" + which
+            return f"Double click ({MOUSE_BUTTON_LABELS.get(self.button, self.button)})"
         if self.type == "text":
             preview = self.text.replace("\n", "\u21b5")
             if len(preview) > 24:
@@ -543,6 +542,7 @@ class Config:
     repeat_rate_hz: float = 25.0
     poll_hz: int = 250
     haptics: bool = True
+    hide_controller: bool = True  # outside game mode, when HidHide is installed
     start_enabled: bool = True
     preferred_device: str = ""    # SDL GUID; empty = first available
 
@@ -571,7 +571,7 @@ class Config:
         _fill_dataclass(cfg.overlay, data.get("overlay"))
         _load_keyboard(cfg.keyboard, data.get("keyboard"))
         for key in ("trigger_threshold", "repeat_delay_ms", "repeat_rate_hz", "poll_hz",
-                    "haptics", "start_enabled", "preferred_device", "active_device", "input_mode",
+                    "haptics", "hide_controller", "start_enabled", "preferred_device", "active_device", "input_mode",
                     "right_stick_mode"):
             if key in data:
                 try:
@@ -644,6 +644,7 @@ class Config:
             "repeat_rate_hz": self.repeat_rate_hz,
             "poll_hz": self.poll_hz,
             "haptics": self.haptics,
+            "hide_controller": self.hide_controller,
             "start_enabled": self.start_enabled,
             "preferred_device": self.preferred_device,
             "active_device": self.active_device,

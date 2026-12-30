@@ -10,7 +10,7 @@ import tkinter as tk
 from logging.handlers import RotatingFileHandler
 from typing import Callable
 
-from . import APP_NAME, __version__
+from . import APP_NAME, __version__, hidhide
 from .config import Config, Macro, load_config, log_path, save_config
 from .engine import Engine
 from .macros import MacroRecorder
@@ -75,6 +75,7 @@ class App:
         self.radial_hud = RadialHud(self.root, self)
         self._closing = False
         self._tracked_device_guid = (self.config.active_device or "").lower()
+        self.hider = hidhide.ControllerHider()  # before the engine opens the controller
         self.engine.start()
         self.root.after(60, self._poll)
 
@@ -99,6 +100,10 @@ class App:
             self._handle_event(kind, data)
         status = self.engine.status()
         self._sync_device_profile(status)
+        self.hider.update(
+            hide=self.config.hide_controller and status.enabled and status.input_mode != "game",
+            guid=status.device_guid if status.connected else "",
+        )
         self.overlay.refresh(status)
         try:
             self.radial_hud.refresh(status)
@@ -288,6 +293,7 @@ class App:
             except Exception:
                 pass
         self.engine.stop()
+        self.hider.close()
         try:
             self.save_config()
         except Exception:
@@ -299,11 +305,22 @@ class App:
         log.info("%s exited", APP_NAME)
 
 
+def _show_controller(args: list[str]) -> int:
+    """Cleanup run: once process ``args[0]`` (if given) ends, undo any leftover hiding."""
+    if args and args[0].isdigit():
+        hidhide.wait_for_process(int(args[0]))
+    if _acquire_single_instance() is not None:  # else a running macropad is in charge of it
+        hidhide.show()
+    return 0
+
+
 def main() -> int:
     if sys.platform != "win32":
         print("Gamepad Macropad currently supports Windows only.", file=sys.stderr)
         return 2
     _configure_logging()
+    if hidhide.SHOW_FLAG in sys.argv:
+        return _show_controller(sys.argv[sys.argv.index(hidhide.SHOW_FLAG) + 1:])
     _set_dpi_aware()
     mutex = _acquire_single_instance()
     if mutex is None:
